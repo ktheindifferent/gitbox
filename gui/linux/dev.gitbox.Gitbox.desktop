@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Gitbox
+Comment=Repository sync status and controls
+Exec=gitbox-gtk
+Icon=gitbox
+Terminal=false
+Categories=Utility;Development;
+StartupNotify=false
