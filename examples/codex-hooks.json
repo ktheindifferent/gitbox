@@ -1,0 +1,43 @@
+{
+  "description": "Optional fail-open Gitbox lifecycle integration; edit events queue incremental local context refreshes on the shared daemon.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "^(startup|resume|clear|compact)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/gitbox mcp hook /path/to/repos",
+            "timeout": 10,
+            "additionalContextLimit": 4000
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/gitbox mcp hook /path/to/repos",
+            "timeout": 6,
+            "additionalContextLimit": 4000
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(Write|Edit|apply_patch)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/gitbox mcp hook /path/to/repos",
+            "timeout": 3,
+            "async": true
+          }
+        ]
+      }
+    ]
+  }
+}

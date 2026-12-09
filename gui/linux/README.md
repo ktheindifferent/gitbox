@@ -9,7 +9,8 @@ CLI/core instead of being reimplemented in the GUI.
 The app registers a StatusNotifierItem tray/status icon when the desktop
 provides a watcher. Clicking the tray icon toggles the main window. Closing the
 window hides it instead of quitting. If no tray watcher is available, the app
-falls back to showing the window on launch.
+falls back to showing the window on launch. Launching it again shows the
+existing window. The credential vault can also be closed and reopened safely.
 
 ## Build
 
@@ -17,6 +18,18 @@ falls back to showing the window on launch.
 meson setup builddir gui/linux
 meson compile -C builddir
 ```
+
+## Test
+
+```sh
+meson test -C builddir --print-errorlogs
+```
+
+Process-output tests run without a display. Window lifecycle tests require a
+GTK display and are skipped when one is unavailable. They can run on an
+isolated GTK4 Broadway display or under Xvfb; use `dbus-run-session --` before
+the test command to isolate its session bus. Tests do not invoke the installed
+Gitbox CLI or access credentials.
 
 ## Run
 

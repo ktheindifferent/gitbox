@@ -1,0 +1,40 @@
+version = 1
+
+# Relative paths resolve from the collection file; absolute local paths also work.
+roots = ["../", "../../another-project-group"]
+include = []
+exclude = ["**/generated/**", "**/coverage/**", "**/vendor/**"]
+max_file_bytes = 2097152
+max_index_files = 25000
+max_index_bytes = 268435456
+max_index_chunks = 250000
+max_shard_files = 15000
+max_shard_bytes = 134217728
+max_shard_chunks = 125000
+route_repositories = 4
+max_loaded_shards = 4
+freshness_interval_seconds = 5
+include_linked_worktrees = true
+
+# Keys use the repository names reported before aliasing. Quote names with slashes.
+[repositories."owner/backend"]
+alias = "backend"
+tags = ["product", "server"]
+weight = 1.25
+
+[repositories."owner/web"]
+alias = "web"
+tags = ["product", "frontend"]
+weight = 1.0
+
+# Optional local non-Git context. It is indexed with the same path, secret,
+# binary, redaction, and prompt-injection safeguards as repository content.
+[artifacts."architecture-notes"]
+path = "../../project-notes"
+tags = ["docs", "adr"]
+weight = 1.1
+
+[security]
+redact_secrets = true
+scan_prompt_injection = true
+sensitive_path_fragments = ["production-secrets", "customer-data"]

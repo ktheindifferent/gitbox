@@ -11,3 +11,10 @@ executable('gitbox-gtk',
   c_args: ['-DGITBOX_ICON_THEME_PATH="@0@"'.format(icon_theme_path)],
   dependencies: [gtk],
   install: true)
+
+gui_tests = executable('test-gitbox-gtk',
+  'tests/test-gitbox-gtk.c',
+  c_args: ['-DGITBOX_ICON_THEME_PATH="@0@"'.format(icon_theme_path)],
+  dependencies: [gtk])
+test('gitbox-gtk', gui_tests, timeout: 30,
+  env: ['GTK_A11Y=none', 'GIO_USE_VFS=local'])

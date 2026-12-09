@@ -79,6 +79,9 @@ LibreOffice, and/or Calibre as described below. `git-lfs` is required only with
   provider API with `--prune-local`.
 - Supports owner/repository filters and JSON output for repository inventory.
 - Can explicitly pull Git LFS files after clone/update with `--lfs`.
+- Can register a read-only local MCP server with Codex for persistent hybrid
+  retrieval, context packs, repository/contract graphs, change impact, live Git
+  context, resources, and guided workflows across one or more local roots.
 - Retries transient HTTPS clone/fetch transport failures without disabling TLS
   verification, uses a bounded anonymous system-Git fallback with visible
   progress, and skips Gitea/GitLab repositories explicitly reported as empty.
@@ -100,6 +103,8 @@ usage: gitbox [sync] <directory> [options]
        gitbox credential import [--config PATH]
        gitbox service install <directory> [sync options]
        gitbox service remove|status [--config PATH]
+       gitbox mcp <target> [--name NAME] [--scope user|project] [--force]
+       gitbox mcp init|index|status|watch|eval ...
 
 Commands:
   sync <directory>          Clone missing repositories and update existing ones
@@ -118,6 +123,7 @@ Commands:
   service install <dir>     Install a user background sync timer
   service remove            Remove the user background sync timer
   service status            Show user background sync timer status
+  mcp <target>              Register local multi-repository context with Codex
 
 Shorthand:
   gitbox <directory>        Same as gitbox sync <directory>
@@ -170,6 +176,324 @@ Options:
                              Requires --parquet; 0 disables the threshold
   --json                    Print machine-readable output for list and sync
 ```
+
+## Codex MCP project context
+
+Gitbox gives Codex durable, read-only context over one repository tree or a
+collection of unrelated local roots. It remains entirely local: there is no
+HTTP transport, hosted service, source upload, remote embedding API, or
+repository-code execution.
+
+After installing Gitbox and the Codex CLI, point it at a directory containing
+one or more Git worktrees:
+
+```sh
+gitbox mcp /path/to/repos
+```
+
+The command discovers repositories, tests the exact STDIO server command, and
+registers it in the user's Codex configuration as `gitbox`. The equivalent
+manual registration is:
+
+```sh
+codex mcp add gitbox -- /absolute/path/to/gitbox mcp bridge /absolute/path/to/repos --profile context
+```
+
+Start a new Codex session or restart the current Codex client after setup. The
+small STDIO bridge connects every session to one shared local daemon and starts
+it when needed. Warm indexes, shard caches, metrics, memory, and filesystem
+watchers are therefore reused across Codex sessions. MCP messages stay on
+stdout; daemon logs are private files below the Gitbox cache directory. The
+initialize, tool-catalog, resource-catalog, ping, and shutdown paths do not wait
+behind a long retrieval in another session. If the shared daemon fails a bounded
+health probe, the bridge starts an isolated direct server for that session; it
+also exits without waiting on a blocked stdin copier when Codex disconnects.
+Prompt lifecycle retrieval is scoped from the Codex working directory to one
+configured repository. It uses only a small verified ready segment or a cited,
+two-second bounded `git grep` fallback. Edit hooks return immediately and queue
+incremental index work on the shared daemon instead of launching a cold build
+in the hook process. `gitbox mcp hook <target>` is the command-hook adapter: it
+reads one Codex hook event from stdin, connects to the same daemon with bounded
+startup and response deadlines, emits only the documented Codex hook result
+shape, and fails open when context is unavailable. The CLI, IDE extension, and desktop app share MCP configuration, as described in the
+[official Codex MCP documentation](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).
+
+For configuration that travels with a trusted project, write the registration
+to that project's `.codex/config.toml`:
+
+```sh
+gitbox mcp /path/to/repos --scope project --project /path/to/project
+```
+
+Gitbox preserves unrelated TOML and comments. Codex loads project-scoped MCP
+configuration only for trusted projects. User scope remains the default.
+
+Setup uses the compact `context` tool profile by default and also writes the
+matching Codex `enabled_tools` allowlist. Choose `review`, `history`,
+`architecture`, or `full` when a session needs a different surface:
+
+```sh
+gitbox mcp /path/to/repos --profile review --force
+gitbox mcp /path/to/repos --profile full --force
+```
+
+Profiles affect tool discovery, not the shared daemon's index, so differently
+profiled sessions reuse the same private cache and watcher state.
+
+Use separate names for independent contexts:
+
+```sh
+gitbox mcp ~/work --name gitbox-work
+gitbox mcp ~/personal --name gitbox-personal
+codex mcp list
+```
+
+Setup is idempotent when the name, executable, and target already match. Gitbox
+refuses to overwrite a different registration unless `--force` is supplied.
+Remove a user registration with `codex mcp remove NAME`.
+
+### Collections
+
+For disjoint roots, aliases, tags, retrieval weights, path rules, or security
+settings, create a collection:
+
+```sh
+mkdir -p ~/projects
+gitbox mcp init ~/projects --root ~/work --root ~/shared-libraries
+$EDITOR ~/projects/.gitbox-mcp.toml
+gitbox mcp ~/projects
+```
+
+Relative roots resolve from the collection file. A representative file is:
+
+```toml
+version = 1
+roots = ["../work", "../shared-libraries"]
+exclude = ["**/generated/**", "**/coverage/**", "**/vendor/**"]
+max_file_bytes = 2097152
+max_index_files = 25000
+max_index_bytes = 268435456
+max_index_chunks = 250000
+max_shard_files = 15000
+max_shard_bytes = 134217728
+max_shard_chunks = 125000
+route_repositories = 4
+max_loaded_shards = 4
+freshness_interval_seconds = 5
+include_linked_worktrees = true
+
+[repositories."owner/backend"]
+alias = "backend"
+tags = ["product", "server"]
+weight = 1.25
+
+[artifacts."architecture-notes"]
+path = "../project-notes"
+tags = ["docs", "adr"]
+weight = 1.1
+
+[security]
+redact_secrets = true
+scan_prompt_injection = true
+sensitive_path_fragments = ["production-secrets"]
+```
+
+See [`examples/gitbox-mcp.toml`](examples/gitbox-mcp.toml) for a complete
+template. Artifact roots are local, non-Git sources for ADRs, issue exports,
+design notes, and CI logs; they use the same confinement, binary, secret,
+redaction, and prompt-injection rules as repositories. Include rules form an
+allowlist when non-empty; exclude and sensitive rules always win. Retrieval
+weights range from `0.1` to `10.0` and affect ranking only.
+
+### Retrieval and code intelligence
+
+The full profile exposes 41 tools. Thirty-seven are read-only or rebuild only
+derived local caches; four explicit memory/context lifecycle tools mutate only
+private local sidecars, never a repository:
+
+- `get_context` assembles a token-budgeted evidence pack with excerpts,
+  definitions, resolved dependencies, contracts, worktree state, citations,
+  resource links, redaction counts, and trust labels. The approximate budget
+  covers the complete serialized tool result at four bytes per token, including
+  text, metadata, and resource links. A `budget_limited` flag reports omissions;
+  persisted citations cover only the source lines actually delivered.
+- `search_code` routes queries to full per-repository shards, then combines
+  code-aware BM25 with a corpus-trained local distributional semantic model
+  over structural chunks. The model learns term neighborhoods from indexed
+  code, stores no source text, uses no model download or network, and supports
+  `hybrid`, `lexical`, and `semantic` modes, repository/tag filters, a bounded
+  `global` fallback, and inspectable learned expansions.
+- `read_file`, `list_files`, and `get_repository_map` provide exact bounded
+  source context and repository structure.
+- `find_symbol` locates likely definitions, while `find_references` finds exact
+  usage lines. `syntax_graph` and `find_implementations` expose Tree-sitter
+  definitions, calls, imports, parents, and implementation edges for Rust,
+  Python, JavaScript/TypeScript, Go, Java, C, and C++.
+- `repository_graph` infers packages and dependencies from Cargo, npm, Python,
+  Go, Maven, Gradle, .NET, Composer, and Ruby manifests plus common imports.
+  `trace_dependency` traverses resolved local edges.
+- `find_contract_consumers` connects OpenAPI operations, protobuf
+  packages/services/messages/RPCs, GraphQL types, and JSON-schema identifiers
+  to likely consumers.
+- `impact_analysis` combines changed paths/symbols, inbound repository edges,
+  cross-repository references, and likely tests. `changed_symbols` and
+  `compare_refs` expose the underlying change evidence.
+- `change_context` packages the commits, filtered diff, changed symbols,
+  cross-repository impact, and likely tests between two locally available refs.
+- `git_status`, `git_history`, `git_diff`, `git_show`, `git_blame`, and
+  `search_history` provide bounded live and historical context without
+  contacting remotes or running hooks, filesystem monitors, text converters,
+  or external diff drivers. Collection include/exclude rules apply to Git paths
+  too, and secret redaction covers commit authors, subjects, branches, and tags.
+- `search_code_at_ref`, `repository_ownership`, `cochange_analysis`, and
+  `recommend_tests` add historical source, contributor/hotspot, hidden-coupling,
+  and non-executing test-impact evidence.
+- `semantic_index` ingests and queries existing SCIP protobuf/JSON, LSIF JSON/JSONL,
+  `compile_commands.json`, and rustdoc JSON without running an indexer.
+  `engineering_artifacts` normalizes SARIF, JUnit, LCOV, CODEOWNERS, CycloneDX,
+  SPDX, compiler diagnostics, lockfiles, and CI definitions into cited facts.
+- `repository_versions` reports local heads, branches, tags, manifest versions,
+  and linked worktrees. `version_impact` compares a locally available ref across
+  repositories and projects changes through dependency edges without fetching.
+- `get_context` returns a stable `context_id`; continuing it yields delta
+  citations. `context_status` re-hashes citations, `close_context` removes the
+  expiring local pack, and `lifecycle_context` supports Codex hooks and
+  post-compaction rehydration.
+- `remember_project_fact`, `forget_project_fact`, and `list_project_memory`
+  manage user-authorized, cited local facts with expiry and moved-HEAD
+  staleness. Likely secrets are rejected.
+- `list_repositories`, `refresh_index`, `diagnostics`, `explain_retrieval`, and
+  `observability` expose scope, routing, incremental refresh, cache, graph,
+  security, aggregate latency, and shard health without recording source text.
+
+Every tool publishes an input and output schema. Search and context results
+include MCP resource links. Resources cover the collection catalog, repository
+maps, inferred graph, index status, explicit memory, observability, a
+self-contained private HTML dashboard, and bounded files. Five prompt workflows are
+available: `understand_project`, `trace_feature`, `review_worktree`,
+`prepare_context`, and `assess_change_impact`.
+
+### Persistent indexing and freshness
+
+The first retrieval creates compressed indexes below
+`${XDG_CACHE_HOME:-~/.cache}/gitbox/mcp`. A bounded collection index supports
+graphs and global fallback; adaptive retrieval builds fuller repository shards
+only for likely-relevant projects and keeps a configurable LRU set warm. Later
+requests reuse unchanged file analyses and rebuild only changed files. An
+unchanged cache is not recompressed. Gitbox also publishes ready-to-query hot
+segments for the collection and every built shard. A restarted daemon can serve
+its protocol catalog immediately. Large global segments are loaded and
+source-fingerprint validated only when a global or graph-heavy tool requests
+them; the daemon does not eagerly inflate the collection cache after startup.
+Builds verify that source fingerprints remain unchanged while files are being
+analyzed. If edits race with a build, its result is rejected and can be retried
+after the edits settle. File reuse and freshness checks include Unix inode and
+change timestamps, or streamed content fingerprints on other platforms, so
+same-size edits that preserve modification times still invalidate cached text.
+After local edits, recursive filesystem notifications and the optional Codex
+`PostToolUse` hook invalidate stale segments, coalesce bursts, and incrementally
+rebuild repository shards plus collection-wide dependency context on a
+background thread. Watch targets are reconciled when collection roots or linked
+worktrees change. A periodic fallback fingerprint also runs outside the request
+lock, so freshness checks do not stall Codex calls. This processing is strictly
+local: it never runs `git fetch` or `git pull`. The shared daemon keeps protocol
+catalog and shutdown paths lock-free while a tool is busy. Linked Git
+worktrees are discovered by default, including Codex-created worktrees; disable
+that only with `include_linked_worktrees = false`.
+
+To keep very large collections responsive, the default index is capped at
+25,000 files, 256 MiB of UTF-8 input, and 250,000 chunks. Gitbox distributes
+each remaining budget as a rolling fair share across repositories, prioritizes
+manifests and first-party source, and rolls unused capacity forward. This keeps
+every repository represented instead of letting one large tree consume the
+collection. `max_index_files`, `max_index_bytes`, and `max_index_chunks` can be
+tuned in the collection file. `max_shard_*`, `route_repositories`, and
+`max_loaded_shards` independently bound adaptive detail and resident memory;
+status, routing traces, and diagnostics report active limits and omissions.
+
+Gitbox sync also performs a best-effort incremental pre-index after a successful
+non-dry-run sync. Operators can manage it directly:
+
+```sh
+gitbox mcp index /path/to/repos
+gitbox mcp index /path/to/repos --force
+gitbox mcp status /path/to/repos
+gitbox mcp status /path/to/repos --json
+gitbox mcp watch /path/to/repos --interval 5
+gitbox mcp daemon-status /path/to/repos
+gitbox mcp doctor /path/to/repos
+gitbox mcp top /path/to/repos
+gitbox mcp dashboard /path/to/repos
+gitbox mcp dashboard /path/to/repos --html /tmp/gitbox-dashboard.html
+gitbox mcp logs /path/to/repos --follow
+```
+
+The server emits MCP progress when a client supplies a progress token,
+cooperatively honors cancellation between files, supports MCP logging levels,
+bounds local Git subprocesses to 20 seconds, and notifies clients when resources
+change. Logs never include tool arguments or source content and rotate at
+10 MiB. Aggregate metrics are mode `0600` local JSON and contain counts and
+latencies, not queries or code.
+
+### Codex plugin
+
+Gitbox can also be packaged as a personal Codex plugin containing the MCP
+bridge, retrieval guidance skill, lifecycle hooks, and private dashboard
+resource. Its `.mcp.json` invokes the installed absolute binary with
+`mcp bridge <target> --profile context`.
+
+The bundled hooks invoke the installed `gitbox mcp hook` command instead of
+depending on an MCP connection during hook initialization. `SessionStart`
+handles startup, resume, clear, and post-compaction rehydration;
+`UserPromptSubmit` retrieves a small cited pack; and an asynchronous,
+edit-related `PostToolUse` invalidates and queues incremental rebuilding of
+derived indexes. There is deliberately no
+`Stop` command, so Gitbox cannot hold session shutdown open. Prompt hooks route
+at most one repository and use a two-second lexical fallback when no suitably
+small verified shard is ready. Codex requires review of a new or changed plugin
+hook hash; use `/hooks` once after installation. Hook errors never grant
+permissions or block edits.
+The plugin adds no HTTP transport, authentication flow, remote asset, or remote
+code access.
+
+### Retrieval evaluation
+
+`gitbox mcp eval` measures hybrid, lexical, and offline-semantic recall at K,
+MRR, nDCG, citation validity, deterministic tool-selection accuracy, adaptive
+route recall, and cold/warm p50/p95/max latency against a project-owned JSON
+corpus:
+
+```sh
+gitbox mcp eval /path/to/repos questions.json --limit 10
+gitbox mcp eval . examples/mcp-retrieval-eval.json
+```
+
+Each item contains `query`, optional `repository`, `tags`, `expected_tool`, and
+`expected_symbols`, plus one or more
+expected `{ "repository": "...", "path": "..." }` objects. Extend
+[`examples/mcp-retrieval-eval.json`](examples/mcp-retrieval-eval.json) with
+project-specific architecture and debugging questions.
+
+### Trust boundary
+
+Files larger than 2 MiB by default, known binary formats, all source symlinks, and
+likely secret paths such as `.env`, private keys, and credential files are
+excluded. The limit is configurable up to 64 MiB. Likely credentials inside
+otherwise-readable source, history, blame, and diffs are redacted. Directory
+queries apply exclusions to individual files, including historical paths.
+Read-only Git commands disable configured clean/process filters as well as
+external diff, text conversion, hooks, and filesystem-monitor helpers. Retrieved
+chunks and direct reads carry deterministic prompt-injection rule IDs when the
+local heuristic finds high-confidence instruction attacks. Labels are advisory,
+and all repository text remains untrusted data; the server sends that boundary
+to Codex in its initialization instructions.
+
+All repository and artifact access is local and read-only. Gitbox never fetches
+a remote, executes repository code, follows source instructions, or sends code
+to an external service. Explicit user-authorized project memory and expiring
+session context metadata live in mode-`0600` private sidecars below the local
+data directory. Derived file analyses, corpus-trained semantic neighborhoods,
+and hot index segments live only in the private cache directory.
 
 ## Examples
 
@@ -266,7 +590,11 @@ Tokens are optional for public GitHub/GitLab discovery but normally necessary
 for useful rate limits and metadata enrichment. Gitbox rejects non-public API
 records even when a token can see them, does not attach the API token to Git
 clone requests, and accepts pagination continuations only from the configured
-API origin. The conventional `GITHUB_TOKEN` and `GITLAB_TOKEN` variables are
+API origin. Pagination counts all API records before public-only filtering, so
+a private-only page does not hide public repositories on later pages. Account
+and external discovery reject repeated pages and verify unique repository
+counts against every reported total before allowing sync or pruning.
+The conventional `GITHUB_TOKEN` and `GITLAB_TOKEN` variables are
 inherited automatically only for `github.com` and `gitlab.com`. A self-hosted
 external site receives no token unless the command explicitly names
 `--token-env` or `--token-command`. External Gitea discovery remains anonymous.
@@ -385,7 +713,12 @@ requested, both must pass a size and SHA-1 integrity check before the checkout
 is removed. Gitbox also rechecks the checkout's origin, committed `HEAD`, and
 working tree immediately before cleanup. A modified, untracked, or ignored
 file, a missing/corrupt export, an empty repository, or any export failure
-causes the checkout to be retained. `--dry-run` only reports the planned
+causes the checkout to be retained. Cleanup also retains stashes, linked
+worktrees, in-progress Git operations, detached checkouts, and additional local
+refs such as notes. Local branch and tag commits must be reachable from a
+locally recorded remote-tracking tip. This is an offline, conservative check;
+tag-only histories without a remote-tracking branch also retain the checkout.
+The same checks apply to the `--dry-run` precheck. `--dry-run` only reports the planned
 deletion. This option cannot be combined with `--lfs`, because committed-tree
 exports contain LFS pointer files rather than hydrated LFS objects.
 
@@ -715,6 +1048,9 @@ gitbox service remove
 
 On Linux this installs a user `systemd` timer named `gitbox-sync.timer` that
 runs every 5 minutes even when the GTK control panel is closed.
+Relative target/config paths are resolved at installation, and token commands
+retain the installation working directory. Reinstall an existing timer to
+update its generated service and script.
 
 Pruning is report-only unless explicitly confirmed:
 

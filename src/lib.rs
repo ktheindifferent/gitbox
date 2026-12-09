@@ -1,6 +1,7 @@
 //! Reusable export primitives and the implementation backing the `gitbox` CLI.
 
 mod app;
+mod mcp;
 
 pub mod research;
 

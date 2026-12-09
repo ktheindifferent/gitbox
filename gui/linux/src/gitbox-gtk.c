@@ -396,11 +396,28 @@ static void on_job_wait_done(GObject *source, GAsyncResult *result, gpointer use
 
 static void read_next_line(Job *job);
 
+static char *read_process_line_finish(GDataInputStream *stream,
+                                      GAsyncResult *result,
+                                      gsize *length,
+                                      GError **error) {
+  char *raw = g_data_input_stream_read_line_finish(stream, result, length, error);
+  if (raw == NULL) {
+    return NULL;
+  }
+  // Git output and filenames need not be UTF-8. Keep draining the pipe even
+  // when a line contains invalid bytes, otherwise the child can block forever
+  // writing to a full pipe while the UI waits for it to exit.
+  char *line = g_utf8_make_valid(raw, *length);
+  g_free(raw);
+  *length = strlen(line);
+  return line;
+}
+
 static void on_line_read(GObject *source, GAsyncResult *result, gpointer user_data) {
   Job *job = user_data;
   GError *error = NULL;
   gsize length = 0;
-  char *line = g_data_input_stream_read_line_finish_utf8(
+  char *line = read_process_line_finish(
       G_DATA_INPUT_STREAM(source), result, &length, &error);
 
   if (error != NULL) {
@@ -665,16 +682,14 @@ static void refresh_credentials_clicked(GtkButton *button, gpointer user_data) {
   refresh_vault(user_data);
 }
 
-static void open_vault(GtkButton *button, gpointer user_data) {
-  (void)button;
-  AppState *state = user_data;
+static void ensure_vault_window(AppState *state) {
   if (state->vault_window != NULL) {
-    gtk_window_present(GTK_WINDOW(state->vault_window));
-    refresh_vault(state);
     return;
   }
 
   state->vault_window = gtk_window_new();
+  // The state retains the window and label pointers for later vault opens.
+  gtk_window_set_hide_on_close(GTK_WINDOW(state->vault_window), TRUE);
   gtk_window_set_title(GTK_WINDOW(state->vault_window), "Gitbox Credentials");
   gtk_window_set_default_size(GTK_WINDOW(state->vault_window), 520, 420);
   gtk_window_set_transient_for(GTK_WINDOW(state->vault_window), GTK_WINDOW(state->window));
@@ -699,14 +714,25 @@ static void open_vault(GtkButton *button, gpointer user_data) {
   gtk_label_set_yalign(GTK_LABEL(state->vault_list), 0.0);
   gtk_widget_add_css_class(state->vault_list, "monospace");
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), state->vault_list);
+}
 
+static void open_vault(GtkButton *button, gpointer user_data) {
+  (void)button;
+  AppState *state = user_data;
+  ensure_vault_window(state);
   refresh_vault(state);
   gtk_window_present(GTK_WINDOW(state->vault_window));
 }
 
 static void activate(GtkApplication *app, gpointer user_data) {
   (void)user_data;
-  AppState *state = g_new0(AppState, 1);
+  AppState *state = g_object_get_data(G_OBJECT(app), "gitbox-state");
+  if (state != NULL) {
+    show_main_window(state);
+    return;
+  }
+  state = g_new0(AppState, 1);
+  g_object_set_data(G_OBJECT(app), "gitbox-state", state);
   state->repo_rows = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, repo_row_free);
 
   state->window = gtk_application_window_new(app);

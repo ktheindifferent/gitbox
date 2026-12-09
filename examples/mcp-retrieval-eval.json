@@ -1,0 +1,93 @@
+[
+  {
+    "query": "Where is command-line argument parsing implemented?",
+    "expected_tool": "get_context",
+    "expected_symbols": ["parse_args"],
+    "expected": [{"repository": "gitbox", "path": "src/app.rs"}]
+  },
+  {
+    "query": "Where is the symbol parse_cli definition?",
+    "expected_tool": "find_symbol",
+    "expected_symbols": ["parse_cli"],
+    "expected": [{"repository": "gitbox", "path": "src/mcp.rs"}]
+  },
+  {
+    "query": "How does the MCP server build its persistent retrieval index?",
+    "expected_tool": "get_context",
+    "expected_symbols": ["build_workspace_index"],
+    "expected": [{"repository": "gitbox", "path": "src/mcp.rs"}]
+  },
+  {
+    "query": "Explain the repository dependency architecture and graph resolution.",
+    "expected_tool": "repository_graph",
+    "expected_symbols": ["build_dependency_graph"],
+    "expected": [{"repository": "gitbox", "path": "src/mcp.rs"}]
+  },
+  {
+    "query": "Where are credentials and private keys redacted from retrieved context?",
+    "expected_tool": "get_context",
+    "expected_symbols": ["sanitize_retrieved_text"],
+    "expected": [{"repository": "gitbox", "path": "src/mcp.rs"}]
+  },
+  {
+    "query": "How are Parquet source snapshots exported and verified?",
+    "expected_tool": "get_context",
+    "expected": [{"repository": "gitbox", "path": "src/parquet_export_impl.rs"}]
+  },
+  {
+    "query": "How are Parquet shard parts compacted and recovered after interruption?",
+    "expected_tool": "get_context",
+    "expected": [{"repository": "gitbox", "path": "src/parquet_shard_impl.rs"}]
+  },
+  {
+    "query": "How is a deterministic compressed repository archive written?",
+    "expected_tool": "get_context",
+    "expected": [{"repository": "gitbox", "path": "src/archive_impl.rs"}]
+  },
+  {
+    "query": "Where does dangerous prompt injection scanning classify hierarchy overrides?",
+    "expected_tool": "get_context",
+    "expected": [{"repository": "gitbox", "path": "src/research.rs"}]
+  },
+  {
+    "query": "How does GitHub pagination reject repeated or cross-origin cursor links?",
+    "expected_tool": "get_context",
+    "expected": [{"repository": "gitbox", "path": "src/app.rs"}]
+  },
+  {
+    "query": "How are session context citations persisted and revalidated after compaction?",
+    "expected_tool": "get_context",
+    "expected_symbols": ["ContextPackEntry", "context_status"],
+    "expected": [{"repository": "gitbox", "path": "src/mcp.rs"}]
+  },
+  {
+    "query": "How are SARIF JUnit coverage and SBOM artifacts ingested?",
+    "expected_tool": "engineering_artifacts",
+    "expected_symbols": ["analyze_engineering_facts"],
+    "expected": [{"repository": "gitbox", "path": "src/mcp.rs"}]
+  },
+  {
+    "query": "How are SCIP LSIF compile_commands and rustdoc semantic indexes parsed?",
+    "expected_tool": "get_context",
+    "expected_symbols": ["analyze_exact_index_facts"],
+    "expected": [{"repository": "gitbox", "path": "src/mcp.rs"}]
+  },
+  {
+    "query": "How does linked worktree discovery support Codex worktrees?",
+    "expected_tool": "get_context",
+    "expected_symbols": ["include_linked_worktrees"],
+    "expected": [{"repository": "gitbox", "path": "src/mcp.rs"}]
+  },
+  {
+    "query": "What is the blast radius of a version change across repositories?",
+    "expected_tool": "impact_analysis",
+    "expected_symbols": ["version_impact"],
+    "expected": [{"repository": "gitbox", "path": "src/mcp.rs"}]
+  },
+  {
+    "query": "How does the local dashboard report shard latency and cache metrics?",
+    "expected_tool": "get_context",
+    "expected_symbols": ["render_dashboard_html"],
+    "expected": [{"repository": "gitbox", "path": "src/mcp.rs"}]
+  }
+]

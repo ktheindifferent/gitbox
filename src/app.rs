@@ -203,7 +203,13 @@ enum RunResult {
 }
 
 fn run() -> Result<RunResult, String> {
-    let config = match parse_args(env::args().skip(1))? {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().is_some_and(|argument| argument == "mcp") {
+        crate::mcp::run_cli(&args[1..])?;
+        return Ok(RunResult::Success);
+    }
+
+    let config = match parse_args(args)? {
         ParsedArgs::Config(config) => config,
         ParsedArgs::Help(text) => return Ok(RunResult::Help(text)),
     };
@@ -906,6 +912,15 @@ fn run() -> Result<RunResult, String> {
         }
     }
 
+    if failed == 0
+        && config.command == CliCommand::Sync
+        && !config.dry_run
+        && let Some(target_dir) = config.target_dir.as_deref()
+        && let Err(error) = crate::mcp::preindex_after_sync(target_dir)
+    {
+        eprintln!("[gitbox-mcp] warning: post-sync index refresh failed: {error}");
+    }
+
     if config.command == CliCommand::Sync {
         if config.output_json {
             println!(
@@ -982,18 +997,15 @@ fn run_doctor(configs: &[Config]) -> Result<RunResult, String> {
         if let (true, Some(token)) = (curl_ok, token.as_deref()) {
             let url = repository_page_url(config, 1);
             match fetch_page(config.provider, &url, Some(token)) {
-                Ok(page) => {
-                    if !page.body.trim_start().starts_with('[') {
+                Ok(page) => match doctor_repository_record_count(config, &page.body) {
+                    Ok(count) => println!(
+                        "ok API reachable; parsed {count} repository record(s) on first page"
+                    ),
+                    Err(err) => {
                         failures += 1;
-                        println!("fail API response did not look like a repository list");
-                    } else {
-                        let repos = parse_repositories(config.provider, &page.body);
-                        println!(
-                            "ok API reachable; parsed {} repository record(s) on first page",
-                            repos.len()
-                        );
+                        println!("fail API response: {err}");
                     }
-                }
+                },
                 Err(err) => {
                     failures += 1;
                     println!("fail API request: {err}");
@@ -1011,6 +1023,10 @@ fn run_doctor(configs: &[Config]) -> Result<RunResult, String> {
         println!("Done. doctor found {failures} problem(s).");
         Ok(RunResult::Failure)
     }
+}
+
+fn doctor_repository_record_count(config: &Config, body: &str) -> Result<usize, String> {
+    parse_repository_page(config, body).map(|repositories| repositories.len())
 }
 
 fn report_check(label: &str, result: Result<String, String>, failures: &mut usize) -> bool {
@@ -1241,7 +1257,7 @@ fn run_service_command(config: &Config) -> Result<RunResult, String> {
 
 #[cfg(target_os = "linux")]
 fn install_background_service(config: &Config) -> Result<RunResult, String> {
-    let config_dir = config_file_path(config)?
+    let config_dir = absolute_service_path(&config_file_path(config)?)?
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
@@ -1261,9 +1277,10 @@ fn install_background_service(config: &Config) -> Result<RunResult, String> {
         )
     })?;
 
-    let command = service_sync_command(config, &find_gitbox_executable())?;
-
-    let script = format!("#!/bin/sh\nset -eu\n{command}\n");
+    let working_directory = env::current_dir()
+        .map_err(|err| format!("failed to resolve service working directory: {err}"))?;
+    let script = service_sync_script(config, &find_gitbox_executable(), &working_directory)?;
+    let service_unit = render_background_service_unit(&script_path)?;
     fs::write(&script_path, script)
         .map_err(|err| format!("failed to write {}: {err}", script_path.display()))?;
     #[cfg(unix)]
@@ -1284,14 +1301,8 @@ fn install_background_service(config: &Config) -> Result<RunResult, String> {
 
     let service_path = service_dir.join("gitbox-sync.service");
     let timer_path = service_dir.join("gitbox-sync.timer");
-    fs::write(
-        &service_path,
-        format!(
-            "[Unit]\nDescription=Gitbox background sync\n\n[Service]\nType=oneshot\nExecStart={}\n",
-            script_path.display()
-        ),
-    )
-    .map_err(|err| format!("failed to write {}: {err}", service_path.display()))?;
+    fs::write(&service_path, service_unit)
+        .map_err(|err| format!("failed to write {}: {err}", service_path.display()))?;
     fs::write(
         &timer_path,
         "[Unit]\nDescription=Run Gitbox sync every 5 minutes\n\n[Timer]\nOnBootSec=1min\nOnUnitActiveSec=5min\nUnit=gitbox-sync.service\n\n[Install]\nWantedBy=timers.target\n",
@@ -1302,6 +1313,47 @@ fn install_background_service(config: &Config) -> Result<RunResult, String> {
     run_systemctl(["--user", "enable", "--now", "gitbox-sync.timer"])?;
     println!("installed gitbox-sync.timer");
     Ok(RunResult::Success)
+}
+
+#[cfg(target_os = "linux")]
+fn absolute_service_path(path: &Path) -> Result<PathBuf, String> {
+    std::path::absolute(path)
+        .map_err(|err| format!("failed to resolve service path {}: {err}", path.display()))
+}
+
+#[cfg(target_os = "linux")]
+fn service_sync_script(
+    config: &Config,
+    gitbox: &str,
+    working_directory: &Path,
+) -> Result<String, String> {
+    let command = service_sync_command(config, gitbox)?;
+    Ok(format!(
+        "#!/bin/sh\nset -eu\ncd {}\n{command}\n",
+        shell_quote(
+            &absolute_service_path(working_directory)?
+                .display()
+                .to_string()
+        )
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn render_background_service_unit(script_path: &Path) -> Result<String, String> {
+    let absolute = absolute_service_path(script_path)?;
+    let path = absolute
+        .to_str()
+        .filter(|path| !path.chars().any(char::is_control))
+        .ok_or_else(|| "service script path must be printable UTF-8".to_string())?;
+    // systemd command lines are not shell commands: escape its quoting and
+    // percent specifiers, and use ':' to disable environment substitution.
+    let path = path
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    Ok(format!(
+        "[Unit]\nDescription=Gitbox background sync\n\n[Service]\nType=oneshot\nExecStart=:/bin/sh \"{path}\"\n"
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -1326,10 +1378,13 @@ fn service_sync_arguments(config: &Config) -> Result<Vec<String>, String> {
         );
     }
 
-    let mut arguments = vec!["sync".to_string(), target_dir.display().to_string()];
+    let mut arguments = vec![
+        "sync".to_string(),
+        absolute_service_path(target_dir)?.display().to_string(),
+    ];
     if let Some(path) = &config.config_path {
         arguments.push("--config".to_string());
-        arguments.push(path.display().to_string());
+        arguments.push(absolute_service_path(path)?.display().to_string());
     } else {
         // A timer must keep the one-shot source selected at install time even
         // if an OS-default config appears later.
@@ -1633,8 +1688,63 @@ fn save_credentials(config: &Config, store: &BTreeMap<String, String>) -> Result
     }
     let plaintext = render_credential_plaintext(store);
     let encrypted = encrypt_credentials(config, plaintext.as_bytes())?;
-    fs::write(&path, encrypted)
-        .map_err(|err| format!("failed to write credentials {}: {err}", path.display()))
+    write_encrypted_credentials(&path, &encrypted)
+}
+
+fn write_encrypted_credentials(path: &Path, encrypted: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(format!(
+                "credential destination is not a regular file: {}",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect credentials {}: {err}",
+                path.display()
+            ));
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut partial_name = path
+        .file_name()
+        .ok_or_else(|| "credential path has no filename".to_string())?
+        .to_os_string();
+    partial_name.push(format!(
+        ".{}.{:016x}.partial",
+        std::process::id(),
+        OsRng.next_u64()
+    ));
+    let partial = parent.join(partial_name);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&partial)
+        .map_err(|err| format!("failed to stage encrypted credentials: {err}"))?;
+    let result = file
+        .write_all(encrypted.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = result {
+        let _ = fs::remove_file(&partial);
+        return Err(format!("failed to write encrypted credentials: {err}"));
+    }
+    if let Err(err) = fs::rename(&partial, path) {
+        let _ = fs::remove_file(&partial);
+        return Err(format!("failed to publish encrypted credentials: {err}"));
+    }
+    sync_directory(parent)
 }
 
 fn parse_credential_plaintext(contents: &str) -> Result<BTreeMap<String, String>, String> {
@@ -1667,6 +1777,7 @@ fn escape_field(value: &str) -> String {
         .replace('\\', "\\\\")
         .replace('\t', "\\t")
         .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 fn unescape_field(value: &str) -> String {
@@ -1680,6 +1791,7 @@ fn unescape_field(value: &str) -> String {
         match chars.next() {
             Some('t') => output.push('\t'),
             Some('n') => output.push('\n'),
+            Some('r') => output.push('\r'),
             Some('\\') => output.push('\\'),
             Some(other) => output.push(other),
             None => output.push('\\'),
@@ -1705,15 +1817,22 @@ fn encrypt_credentials(config: &Config, plaintext: &[u8]) -> Result<String, Stri
 }
 
 fn decrypt_credentials(config: &Config, encrypted: &str) -> Result<String, String> {
+    let key = credential_encryption_key(config, false)?;
+    decrypt_credentials_with_key(&key, encrypted)
+}
+
+fn decrypt_credentials_with_key(key: &[u8], encrypted: &str) -> Result<String, String> {
     let mut parts = encrypted.splitn(3, ':');
     let version = parts.next().unwrap_or_default();
     if version != "v1" {
         return Err("unsupported credential store version".to_string());
     }
     let nonce = hex_decode(parts.next().unwrap_or_default())?;
+    if nonce.len() != 12 {
+        return Err("credential store nonce must contain exactly 12 bytes".to_string());
+    }
     let ciphertext = hex_decode(parts.next().unwrap_or_default())?;
-    let key = credential_encryption_key(config, false)?;
-    let cipher = Aes256Gcm::new_from_slice(&key)
+    let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|err| format!("failed to initialize credential cipher: {err}"))?;
     let plaintext = cipher
         .decrypt(Nonce::from_slice(&nonce), ciphertext.as_ref())
@@ -1726,7 +1845,13 @@ fn credential_encryption_key(config: &Config, create: bool) -> Result<Vec<u8>, S
     let user = credential_keychain_user(config)?;
     let entry = keyring::Entry::new(service, &user)
         .map_err(|err| format!("failed to open OS keychain: {err}"))?;
+    credential_encryption_key_from_entry(&entry, create)
+}
 
+fn credential_encryption_key_from_entry(
+    entry: &keyring::Entry,
+    create: bool,
+) -> Result<Vec<u8>, String> {
     match entry.get_password() {
         Ok(hex) => {
             let key = hex_decode(&hex)?;
@@ -1736,7 +1861,7 @@ fn credential_encryption_key(config: &Config, create: bool) -> Result<Vec<u8>, S
                 Err("stored credential encryption key has invalid length".to_string())
             }
         }
-        Err(_) if create => {
+        Err(keyring::Error::NoEntry) if create => {
             let mut key = [0u8; 32];
             OsRng.fill_bytes(&mut key);
             entry
@@ -2209,7 +2334,26 @@ fn validate_source_name(name: &str) -> Result<(), String> {
 }
 
 fn strip_comment(line: &str) -> &str {
-    line.split_once('#').map_or(line, |(before, _)| before)
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, character) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if character == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if let Some(delimiter) = quote {
+            if character == delimiter {
+                quote = None;
+            }
+        } else if matches!(character, '\'' | '"') {
+            quote = Some(character);
+        } else if character == '#' {
+            return &line[..index];
+        }
+    }
+    line
 }
 
 fn parse_source_section(line: &str) -> Option<String> {
@@ -3103,6 +3247,8 @@ fn usage() -> String {
         "       gitbox credential import [--config PATH]",
         "       gitbox service install <directory> [sync options]",
         "       gitbox service remove|status [--config PATH]",
+        "       gitbox mcp <target> [--name NAME] [--scope user|project] [--force]",
+        "       gitbox mcp init|index|status|watch|eval ...",
         "",
         "Commands:",
         "  sync <directory>          Clone missing repositories and update existing ones",
@@ -3121,6 +3267,7 @@ fn usage() -> String {
         "  service install <dir>     Install a user background sync timer",
         "  service remove            Remove the user background sync timer",
         "  service status            Show user background sync timer status",
+        "  mcp <target>              Register local multi-repository context with Codex",
         "",
         "Shorthand:",
         "  gitbox <directory>        Same as gitbox sync <directory>",
@@ -3537,6 +3684,20 @@ fn fetch_external_repositories_parallel(
     first_page: ApiPage,
     last_page: usize,
 ) -> Result<Vec<Repo>, String> {
+    fetch_external_repositories_parallel_with(config, first_page, last_page, |url| {
+        fetch_page(config.provider, url, token)
+    })
+}
+
+fn fetch_external_repositories_parallel_with<F>(
+    config: &Config,
+    first_page: ApiPage,
+    last_page: usize,
+    fetch: F,
+) -> Result<Vec<Repo>, String>
+where
+    F: Fn(&str) -> Result<ApiPage, String> + Sync,
+{
     if last_page > MAX_API_PAGES {
         return Err(format!(
             "API reported {last_page} repository pages, exceeding the safety limit of {MAX_API_PAGES}"
@@ -3544,12 +3705,14 @@ fn fetch_external_repositories_parallel(
     }
 
     let total_count = first_page.total_count;
-    let first_repos = parse_repository_page(config, &first_page.body)?;
-    let mut discovered = first_repos.len();
+    let first_repos = parse_repository_page_details(config, &first_page.body)?;
+    let mut coverage = DiscoveryCoverage::default();
+    coverage.record(1, first_repos.record_names, total_count)?;
+    let mut discovered = first_repos.repositories.len();
     report_discovery_progress(config, 1, Some(last_page), discovered, total_count, 1);
 
     let mut pages = BTreeMap::new();
-    pages.insert(1usize, first_repos);
+    pages.insert(1usize, first_repos.repositories);
     let next_page = AtomicUsize::new(2);
     let cancelled = AtomicBool::new(false);
     let (sender, receiver) = mpsc::channel();
@@ -3560,6 +3723,7 @@ fn fetch_external_repositories_parallel(
             let sender = sender.clone();
             let next_page = &next_page;
             let cancelled = &cancelled;
+            let fetch = &fetch;
             scope.spawn(move || {
                 while !cancelled.load(Ordering::Relaxed) {
                     let page = next_page.fetch_add(1, Ordering::Relaxed);
@@ -3567,7 +3731,7 @@ fn fetch_external_repositories_parallel(
                         break;
                     }
                     let url = repository_page_url(config, page);
-                    let result = fetch_page(config.provider, &url, token);
+                    let result = fetch(&url);
                     if sender.send((page, result)).is_err() {
                         break;
                     }
@@ -3580,7 +3744,11 @@ fn fetch_external_repositories_parallel(
         let mut first_error = None;
         for (page, result) in receiver {
             completed_pages += 1;
-            match result.and_then(|response| parse_repository_page(config, &response.body)) {
+            match result.and_then(|response| {
+                let parsed = parse_repository_page_details(config, &response.body)?;
+                coverage.record(page, parsed.record_names, response.total_count)?;
+                Ok(parsed.repositories)
+            }) {
                 Ok(page_repos) => {
                     discovered += page_repos.len();
                     pages.insert(page, page_repos);
@@ -3614,26 +3782,31 @@ fn fetch_external_repositories_parallel(
     }
 
     let repositories = deduplicate_repositories(pages.into_values().flatten().collect());
-    if let Some(expected) = total_count
-        && repositories.len() < expected
-    {
-        return Err(format!(
-            "repository discovery found {} unique repositories, fewer than the API-reported total of {expected}; the source may have changed during discovery, so rerun the command",
-            repositories.len()
-        ));
-    }
+    coverage.verify_complete()?;
     Ok(repositories)
 }
 
 fn fetch_external_repositories_sequential(
     config: &Config,
     token: Option<&str>,
-    mut response: ApiPage,
+    response: ApiPage,
 ) -> Result<Vec<Repo>, String> {
+    fetch_external_repositories_sequential_with(config, response, |url| {
+        fetch_page(config.provider, url, token)
+    })
+}
+
+fn fetch_external_repositories_sequential_with<F>(
+    config: &Config,
+    mut response: ApiPage,
+    mut fetch: F,
+) -> Result<Vec<Repo>, String>
+where
+    F: FnMut(&str) -> Result<ApiPage, String>,
+{
     let mut repos = Vec::new();
     let mut page = 1usize;
-    let expected_total = response.total_count;
-    let mut seen_on_previous_page = BTreeSet::new();
+    let mut coverage = DiscoveryCoverage::default();
     let mut seen_urls = BTreeSet::new();
     seen_urls.insert(repository_page_url(config, 1));
     let cursor_pagination = matches!(
@@ -3650,19 +3823,10 @@ fn fetch_external_repositories_sequential(
                 "repository discovery exceeded the safety limit of {MAX_API_PAGES} pages"
             ));
         }
-        let page_repos = parse_repository_page(config, &response.body)?;
-        let count = page_repos.len();
-        let page_names: BTreeSet<String> = page_repos
-            .iter()
-            .map(|repo| repo.full_name.clone())
-            .collect();
-        if count > 0 && page_names == seen_on_previous_page {
-            return Err(format!(
-                "repository discovery received a repeated page at page {page}"
-            ));
-        }
-        seen_on_previous_page = page_names;
-        repos.extend(page_repos);
+        let parsed = parse_repository_page_details(config, &response.body)?;
+        let count = parsed.record_names.len();
+        coverage.record(page, parsed.record_names, response.total_count)?;
+        repos.extend(parsed.repositories);
         report_discovery_progress(
             config,
             page,
@@ -3675,7 +3839,7 @@ fn fetch_external_repositories_sequential(
         let should_continue = response.next_url.is_some()
             || response
                 .total_count
-                .is_some_and(|total_count| repos.len() < total_count)
+                .is_some_and(|total_count| coverage.names.len() < total_count)
             || (!cursor_pagination
                 && response.total_count.is_none()
                 && !response.saw_link_header
@@ -3702,22 +3866,67 @@ fn fetch_external_repositories_sequential(
                 "repository discovery received a repeated continuation URL at page {page}"
             ));
         }
-        response = fetch_page(config.provider, &url, token)?;
+        response = fetch(&url)?;
     }
 
     let repositories = deduplicate_repositories(repos);
-    if let Some(expected) = expected_total
-        && repositories.len() < expected
-    {
-        return Err(format!(
-            "repository discovery found {} unique repositories, fewer than the API-reported total of {expected}",
-            repositories.len()
-        ));
-    }
+    coverage.verify_complete()?;
     Ok(repositories)
 }
 
 fn parse_repository_page(config: &Config, body: &str) -> Result<Vec<Repo>, String> {
+    Ok(parse_repository_page_details(config, body)?.repositories)
+}
+
+struct ParsedRepositoryPage {
+    repositories: Vec<Repo>,
+    // Pagination describes all API records, even ones filtered out of public
+    // discovery. Keep their names for completeness checks, never for cloning.
+    record_names: Vec<String>,
+}
+
+#[derive(Default)]
+struct DiscoveryCoverage {
+    names: BTreeSet<String>,
+    expected_total: Option<usize>,
+}
+
+impl DiscoveryCoverage {
+    fn record(
+        &mut self,
+        page: usize,
+        names: Vec<String>,
+        total: Option<usize>,
+    ) -> Result<(), String> {
+        self.expected_total = self.expected_total.max(total);
+        let nonempty = !names.is_empty();
+        let before = self.names.len();
+        self.names.extend(names);
+        if nonempty && self.names.len() == before {
+            return Err(format!(
+                "repository discovery received a repeated page at page {page}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_complete(&self) -> Result<(), String> {
+        if let Some(expected) = self.expected_total
+            && self.names.len() < expected
+        {
+            return Err(format!(
+                "repository discovery found {} unique repositories, fewer than the API-reported total of {expected}; the source may have changed during discovery, so rerun the command",
+                self.names.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn parse_repository_page_details(
+    config: &Config,
+    body: &str,
+) -> Result<ParsedRepositoryPage, String> {
     let expected_count = repository_record_count(config, body)?;
     let repos = parse_repositories(config.provider, body);
     if repos.len() != expected_count {
@@ -3726,8 +3935,12 @@ fn parse_repository_page(config: &Config, body: &str) -> Result<Vec<Repo>, Strin
             repos.len()
         ));
     }
+    let record_names = repos.iter().map(|repo| repo.full_name.clone()).collect();
     if !config.repository_scope.is_external() {
-        return Ok(repos);
+        return Ok(ParsedRepositoryPage {
+            repositories: repos,
+            record_names,
+        });
     }
     let mut public_repositories = Vec::with_capacity(repos.len());
     for repo in repos {
@@ -3745,7 +3958,10 @@ fn parse_repository_page(config: &Config, body: &str) -> Result<Vec<Repo>, Strin
             }
         }
     }
-    Ok(public_repositories)
+    Ok(ParsedRepositoryPage {
+        repositories: public_repositories,
+        record_names,
+    })
 }
 
 fn validate_external_clone_url(config: &Config, repo: &Repo) -> Result<(), String> {
@@ -3817,6 +4033,7 @@ where
     let mut page = 1usize;
     let mut next_url = repository_page_url(config, page);
     let mut seen_urls = BTreeSet::new();
+    let mut coverage = DiscoveryCoverage::default();
 
     loop {
         if page > MAX_API_PAGES {
@@ -3830,9 +4047,10 @@ where
             ));
         }
         let page_response = fetch(&next_url)?;
-        let page_repos = parse_repository_page(config, &page_response.body)?;
-        let count = page_repos.len();
-        repos.extend(page_repos);
+        let parsed = parse_repository_page_details(config, &page_response.body)?;
+        let count = parsed.record_names.len();
+        coverage.record(page, parsed.record_names, page_response.total_count)?;
+        repos.extend(parsed.repositories);
 
         if let Some(link) = page_response.next_url.as_deref() {
             page += 1;
@@ -3841,7 +4059,7 @@ where
         }
         if page_response
             .total_count
-            .is_some_and(|total_count| repos.len() < total_count)
+            .is_some_and(|total_count| coverage.names.len() < total_count)
         {
             if count == 0 {
                 return Err(
@@ -3859,6 +4077,7 @@ where
         next_url = repository_page_url(config, page);
     }
 
+    coverage.verify_complete()?;
     Ok(deduplicate_repositories(repos))
 }
 
@@ -4289,18 +4508,26 @@ fn parse_repositories(provider: Provider, body: &str) -> Vec<Repo> {
 
 fn repository_record_count(config: &Config, body: &str) -> Result<usize, String> {
     let body = body.trim();
+    let response = serde_json::from_str::<serde_json::Value>(body)
+        .map_err(|err| format!("API response was not valid JSON: {err}"))?;
     let repository_array = match (&config.provider, &config.repository_scope) {
         (Provider::Gitea, RepositoryScope::ExternalAll) => {
-            if json_bool_field(body, "ok") != Some(true) {
+            let object = response
+                .as_object()
+                .ok_or_else(|| "Gitea repository search response was not an object".to_string())?;
+            if object.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
                 return Err("Gitea repository search response did not report success".to_string());
             }
-            json_array_field(body, "data")
+            object
+                .get("data")
+                .and_then(serde_json::Value::as_array)
                 .ok_or_else(|| "Gitea repository search response is missing data".to_string())?
         }
-        (_, _) if body.starts_with('[') => body,
-        _ => return Err("API response was not a repository array".to_string()),
+        (_, _) => response
+            .as_array()
+            .ok_or_else(|| "API response was not a repository array".to_string())?,
     };
-    Ok(split_top_level_objects(repository_array).len())
+    Ok(repository_array.len())
 }
 
 fn repository_metadata_from_value(provider: Provider, value: &serde_json::Value) -> RepoMetadata {
@@ -6502,7 +6729,81 @@ fn validate_checkout_contents(repo: &Repo, repo_path: &Path) -> Result<(), Strin
             repo_path.display()
         ));
     }
-    Ok(())
+    validate_cleanup_git_state(repo_path)
+}
+
+fn validate_cleanup_git_state(repo_path: &Path) -> Result<(), String> {
+    let repository = git2::Repository::open(repo_path)
+        .map_err(|err| format!("failed to inspect Git state before cleanup: {err}"))?;
+    if repository.state() != git2::RepositoryState::Clean {
+        return Err("refusing cleanup because a Git operation is in progress".to_string());
+    }
+    if repository
+        .head_detached()
+        .map_err(|err| format!("failed to verify checkout HEAD before cleanup: {err}"))?
+    {
+        return Err("refusing cleanup because the checkout has a detached HEAD".to_string());
+    }
+    if !repository
+        .worktrees()
+        .map_err(|err| format!("failed to inspect linked worktrees before cleanup: {err}"))?
+        .is_empty()
+    {
+        return Err(
+            "refusing cleanup because linked worktrees depend on this checkout".to_string(),
+        );
+    }
+
+    // Exports contain only the HEAD tree, not stashes or other local history.
+    // Keep the checkout unless every local branch/tag commit is reachable from
+    // a locally recorded remote tip. This check is entirely offline and runs
+    // again after the checkout has been moved to its cleanup quarantine.
+    let mut local_tips = BTreeSet::new();
+    let mut remote_tips = BTreeSet::new();
+    let references = repository
+        .references()
+        .map_err(|err| format!("failed to inspect Git references before cleanup: {err}"))?;
+    for reference in references {
+        let reference = reference
+            .map_err(|err| format!("failed to read a Git reference before cleanup: {err}"))?;
+        let name = reference.name_bytes();
+        if name == b"refs/stash" {
+            return Err("refusing cleanup because the checkout contains stashed work".to_string());
+        }
+        let remote = name.starts_with(b"refs/remotes/");
+        if !remote && !name.starts_with(b"refs/heads/") && !name.starts_with(b"refs/tags/") {
+            return Err(
+                "refusing cleanup because the checkout contains additional local Git references"
+                    .to_string(),
+            );
+        }
+        let commit = reference.peel_to_commit().map_err(|err| {
+            format!(
+                "refusing cleanup because a Git reference cannot be verified as a commit: {err}"
+            )
+        })?;
+        if remote {
+            remote_tips.insert(commit.id());
+        } else {
+            local_tips.insert(commit.id());
+        }
+    }
+    let mut walk = repository
+        .revwalk()
+        .map_err(|err| format!("failed to inspect local Git history before cleanup: {err}"))?;
+    for tip in local_tips {
+        walk.push(tip)
+            .map_err(|err| format!("failed to inspect local Git history before cleanup: {err}"))?;
+    }
+    for tip in remote_tips {
+        walk.hide(tip)
+            .map_err(|err| format!("failed to inspect remote Git history before cleanup: {err}"))?;
+    }
+    match walk.next() {
+        Some(Ok(_)) => Err("refusing cleanup because local commits are not reachable from any remote-tracking reference".to_string()),
+        Some(Err(err)) => Err(format!("failed to verify local Git history before cleanup: {err}")),
+        None => Ok(()),
+    }
 }
 
 fn dry_run_checkout_cleanup_precheck(config: &Config, repo: &Repo) -> Result<(), String> {
@@ -9447,6 +9748,70 @@ mod tests {
     }
 
     #[test]
+    fn repository_pages_require_valid_complete_json() {
+        let config = test_sync_config();
+
+        assert!(parse_repository_page(&config, "[]").unwrap().is_empty());
+
+        for body in ["[", "[] trailing", "[{\"full_name\":\"me/repo\"}"] {
+            let error = parse_repository_page(&config, body).unwrap_err();
+            assert!(error.contains("API response was not valid JSON"), "{error}");
+        }
+
+        let wrong_root = parse_repository_page(&config, r#"{"repositories":[]}"#).unwrap_err();
+        assert!(
+            wrong_root.contains("API response was not a repository array"),
+            "{wrong_root}"
+        );
+
+        let incomplete = parse_repository_page(&config, "[1]").unwrap_err();
+        assert!(incomplete.contains("but 0 could be parsed"), "{incomplete}");
+    }
+
+    #[test]
+    fn doctor_validates_gitea_search_envelopes_like_discovery() {
+        let ParsedArgs::Config(config) = parse_args([
+            "sync".to_string(),
+            "gitea".to_string(),
+            "--external".to_string(),
+            "--all".to_string(),
+            "https://git.example.test".to_string(),
+            "/tmp/gitea".to_string(),
+        ])
+        .unwrap() else {
+            panic!("expected config");
+        };
+
+        let valid = r#"{"ok":true,"data":[{"full_name":"acme/repo","clone_url":"https://git.example/acme/repo.git","private":false}]}"#;
+        assert_eq!(doctor_repository_record_count(&config, valid).unwrap(), 1);
+        assert_eq!(
+            doctor_repository_record_count(&config, r#"{"ok":true,"data":[]}"#).unwrap(),
+            0
+        );
+
+        let malformed = doctor_repository_record_count(
+            &config,
+            r#"{"ok":true,"data":[{"full_name":"acme/repo"}]"#,
+        )
+        .unwrap_err();
+        assert!(
+            malformed.contains("API response was not valid JSON"),
+            "{malformed}"
+        );
+
+        let wrong_data =
+            doctor_repository_record_count(&config, r#"{"ok":true,"data":{}}"#).unwrap_err();
+        assert!(wrong_data.contains("is missing data"), "{wrong_data}");
+
+        let incomplete = doctor_repository_record_count(
+            &config,
+            r#"{"ok":true,"data":[{"clone_url":"https://git.example/repo.git"}]}"#,
+        )
+        .unwrap_err();
+        assert!(incomplete.contains("but 0 could be parsed"), "{incomplete}");
+    }
+
+    #[test]
     fn rejects_failed_or_partial_gitea_search_responses() {
         let ParsedArgs::Config(config) = parse_args([
             "sync".to_string(),
@@ -9870,6 +10235,145 @@ mod tests {
             Some("explicit-token")
         );
         assert!(resolve_optional_external_api_token_with(&explicit, |_| None).is_err());
+    }
+
+    #[test]
+    fn external_discovery_counts_private_records_without_returning_them() {
+        let mut config = test_sync_config();
+        config.repository_scope = RepositoryScope::ExternalAll;
+        let first_page = ApiPage {
+            body: r#"[{"full_name":"acme/private","private":true}]"#.to_string(),
+            saw_link_header: true,
+            next_url: Some(format!("{}/repositories?since=1", config.api_url)),
+            last_page: None,
+            total_count: Some(2),
+        };
+        let mut requests = 0;
+        let repos = fetch_external_repositories_sequential_with(&config, first_page, |_| {
+            requests += 1;
+            assert_eq!(requests, 1);
+            Ok(ApiPage {
+                body: r#"[{"full_name":"acme/public","clone_url":"https://example.test/acme/public.git","private":false}]"#.to_string(),
+                saw_link_header: false,
+                next_url: None,
+                last_page: None,
+                total_count: Some(2),
+            })
+        }).unwrap();
+        assert_eq!(requests, 1);
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].full_name, "acme/public");
+    }
+
+    #[test]
+    fn parallel_discovery_validates_unfiltered_coverage_and_rejects_missing_pages() {
+        let mut config = test_sync_config();
+        config.repository_scope = RepositoryScope::ExternalOwner("acme".to_string());
+        let first_page = || ApiPage {
+            body: r#"[{"full_name":"acme/private","private":true}]"#.to_string(),
+            saw_link_header: true,
+            next_url: None,
+            last_page: Some(2),
+            total_count: Some(2),
+        };
+        let repos = fetch_external_repositories_parallel_with(&config, first_page(), 2, |_| {
+            Ok(ApiPage {
+                body: r#"[{"full_name":"acme/public","clone_url":"https://example.test/acme/public.git","private":false}]"#.to_string(),
+                saw_link_header: true,
+                next_url: None,
+                last_page: None,
+                total_count: None,
+            })
+        }).unwrap();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].full_name, "acme/public");
+        let error = fetch_external_repositories_parallel_with(&config, first_page(), 2, |_| {
+            Ok(ApiPage {
+                body: "[]".to_string(),
+                saw_link_header: true,
+                next_url: None,
+                last_page: None,
+                total_count: None,
+            })
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("fewer than the API-reported total"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn discovery_allows_overlapping_pages_when_the_unique_listing_is_complete() {
+        let config = test_sync_config();
+        let mut calls = 0;
+        let repos = fetch_repositories_with(&config, |_| {
+            calls += 1;
+            assert!(calls <= 2);
+            Ok(ApiPage {
+                body: if calls == 1 {
+                    r#"[{"full_name":"acme/one"},{"full_name":"acme/two"}]"#
+                } else {
+                    r#"[{"full_name":"acme/two"},{"full_name":"acme/three"}]"#
+                }
+                .to_string(),
+                saw_link_header: false,
+                next_url: None,
+                last_page: None,
+                total_count: Some(3),
+            })
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(repos.len(), 3);
+    }
+
+    #[test]
+    fn discovery_rejects_repeated_pages_before_the_reported_total() {
+        let config = test_sync_config();
+        let mut calls = 0;
+        let result = fetch_repositories_with(&config, |_| {
+            calls += 1;
+            assert!(calls <= 2, "discovery kept requesting a repeated page");
+            Ok(ApiPage {
+                body: r#"[{"full_name":"acme/one"},{"full_name":"acme/two"}]"#.to_string(),
+                saw_link_header: false,
+                next_url: None,
+                last_page: None,
+                total_count: Some(3),
+            })
+        });
+        assert!(
+            result.is_err(),
+            "an incomplete duplicate listing was accepted"
+        );
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn discovery_validates_unique_count_when_later_pages_omit_the_total() {
+        let config = test_sync_config();
+        let mut calls = 0;
+        let result = fetch_repositories_with(&config, |_| {
+            calls += 1;
+            assert!(calls <= 2);
+            Ok(ApiPage {
+                body: if calls == 1 {
+                    r#"[{"full_name":"acme/one"},{"full_name":"acme/two"}]"#
+                } else {
+                    r#"[{"full_name":"acme/two"},{"full_name":"acme/three"}]"#
+                }
+                .to_string(),
+                saw_link_header: false,
+                next_url: None,
+                last_page: None,
+                total_count: (calls == 1).then_some(4),
+            })
+        });
+        assert!(
+            result.is_err(),
+            "a listing missing a promised repository was accepted"
+        );
     }
 
     #[test]
@@ -10415,6 +10919,59 @@ mod tests {
         assert_eq!(config.credential_command, Some(CredentialCommand::Import));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn background_service_resolves_relative_sync_paths_at_install_time() {
+        let mut config = test_sync_config();
+        config.target_dir = Some(PathBuf::from("relative mirrors"));
+        config.config_path = Some(PathBuf::from("config/sources.conf"));
+        let arguments = service_sync_arguments(&config).unwrap();
+        let working_directory = env::current_dir().unwrap();
+        assert_eq!(
+            Path::new(&arguments[1]),
+            working_directory.join("relative mirrors")
+        );
+        let position = arguments
+            .iter()
+            .position(|argument| argument == "--config")
+            .unwrap();
+        assert_eq!(
+            Path::new(&arguments[position + 1]),
+            working_directory.join("config/sources.conf")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn background_service_quotes_systemd_paths_and_preserves_working_directory() {
+        let root = test_dir("gitbox-service");
+        let working_directory = root.join("work dir '%n' \"quoted\" \\ ${UNSET}");
+        fs::create_dir_all(&working_directory).unwrap();
+        let unit = render_background_service_unit(&working_directory.join("sync.sh")).unwrap();
+        assert!(unit.contains("ExecStart=:/bin/sh \""));
+        assert!(unit.contains("'%%n' \\\"quoted\\\" \\\\ ${UNSET}/sync.sh\""));
+        assert!(render_background_service_unit(Path::new("/tmp/new\nline")).is_err());
+        let config = test_sync_config();
+        let mut script = service_sync_script(&config, "/bin/echo", &working_directory).unwrap();
+        script.push_str("pwd -P\n");
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .current_dir(env::temp_dir())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap(),
+            working_directory.canonicalize().unwrap().to_str().unwrap()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn renders_and_parses_credential_plaintext() {
         let mut store = BTreeMap::new();
@@ -10423,6 +10980,145 @@ mod tests {
         let parsed = parse_credential_plaintext(&rendered).unwrap();
         assert_eq!(parsed.get("github").unwrap(), "line\tone\nline two");
         assert_eq!(hex_decode(&hex_encode(b"abc")).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn quoted_hashes_survive_source_config_parsing() {
+        let command = r#"printf '%s' 'dummy#token' "#;
+        let config =
+            format!("[source local]\nprovider = github\ntoken_command = {command} # comment\n");
+        let sources = parse_config_file(&config).unwrap();
+        assert_eq!(sources[0].token_command.as_deref(), Some(command.trim()));
+        assert_eq!(
+            strip_comment(r#"key = "double#quoted" # comment"#),
+            r#"key = "double#quoted" "#
+        );
+        assert_eq!(
+            strip_comment(r"key = escaped\#hash # comment"),
+            r"key = escaped\#hash "
+        );
+    }
+
+    #[test]
+    fn malformed_credential_nonce_returns_an_error_without_panicking() {
+        for nonce in ["", "00", "00112233445566778899aabbcc"] {
+            let result = std::panic::catch_unwind(|| {
+                decrypt_credentials_with_key(&[0u8; 32], &format!("v1:{nonce}:00"))
+            });
+            assert!(result.is_ok(), "malformed nonce panicked");
+            assert!(result.unwrap().is_err());
+        }
+    }
+
+    #[test]
+    fn keychain_access_failure_does_not_replace_an_existing_key() {
+        let entry =
+            keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
+        let original = hex_encode(&[7u8; 32]);
+        entry.set_password(&original).unwrap();
+        let mock = entry
+            .get_credential()
+            .downcast_ref::<keyring::mock::MockCredential>()
+            .unwrap();
+        mock.set_error(keyring::Error::NoStorageAccess(Box::new(io::Error::other(
+            "locked fixture",
+        ))));
+        assert!(credential_encryption_key_from_entry(&entry, true).is_err());
+        assert_eq!(entry.get_password().unwrap(), original);
+    }
+
+    #[test]
+    fn keychain_only_creates_a_missing_key_when_requested() {
+        let entry =
+            keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
+        assert!(credential_encryption_key_from_entry(&entry, false).is_err());
+        assert!(matches!(entry.get_password(), Err(keyring::Error::NoEntry)));
+        let key = credential_encryption_key_from_entry(&entry, true).unwrap();
+        assert_eq!(key.len(), 32);
+        assert_eq!(
+            credential_encryption_key_from_entry(&entry, true).unwrap(),
+            key
+        );
+        assert_eq!(
+            credential_encryption_key_from_entry(&entry, false).unwrap(),
+            key
+        );
+    }
+
+    #[test]
+    fn credential_decryption_accepts_valid_stores_and_rejects_tampering() {
+        let key = [9u8; 32];
+        let nonce = [3u8; 12];
+        let plaintext = "fixture\tsecret\\r\n";
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        let mut ciphertext = cipher
+            .encrypt(Nonce::from_slice(&nonce), plaintext.as_bytes())
+            .unwrap();
+        let store = format!("v1:{}:{}", hex_encode(&nonce), hex_encode(&ciphertext));
+        assert_eq!(
+            decrypt_credentials_with_key(&key, &store).unwrap(),
+            plaintext
+        );
+        assert!(decrypt_credentials_with_key(&[0u8; 32], &store).is_err());
+        ciphertext[0] ^= 1;
+        let tampered = format!("v1:{}:{}", hex_encode(&nonce), hex_encode(&ciphertext));
+        assert!(decrypt_credentials_with_key(&key, &tampered).is_err());
+    }
+
+    #[test]
+    fn credential_plaintext_preserves_trailing_carriage_returns() {
+        let store = BTreeMap::from([("fixture".to_string(), "secret\r".to_string())]);
+        assert_eq!(
+            parse_credential_plaintext(&render_credential_plaintext(&store)).unwrap(),
+            store
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_updates_replace_the_file_privately_instead_of_truncating_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = test_dir("gitbox-credential-atomic");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("credentials.enc");
+        let witness = root.join("previous.enc");
+        fs::write(&path, "previous encrypted store").unwrap();
+        fs::hard_link(&path, &witness).unwrap();
+        write_encrypted_credentials(&path, "new encrypted store").unwrap();
+        assert_eq!(
+            fs::read_to_string(&witness).unwrap(),
+            "previous encrypted store"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new encrypted store");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_updates_reject_symlink_destinations_without_touching_targets() {
+        let root = test_dir("gitbox-credential-symlink");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("credentials.enc");
+        let target = root.join("original.enc");
+        fs::write(&target, "original encrypted store").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(write_encrypted_credentials(&path, "new encrypted store").is_err());
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "original encrypted store"
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -11086,6 +11782,98 @@ mod tests {
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cleanup_retains_stashes_not_present_in_the_export() {
+        let (root, config, repo, checkout) = prepared_cleanup_fixture("stash");
+        fs::write(checkout.join("src/lib.rs"), "pub fn unfinished() {}\n").unwrap();
+        test_git(&checkout, ["stash", "push", "-m", "unfinished work"]);
+        assert!(!working_tree_has_cleanup_data(&checkout).unwrap());
+        assert!(delete_exported_checkout(&config, &repo, None).is_err());
+        assert!(
+            git_output(&checkout, ["stash", "list"])
+                .unwrap()
+                .contains("unfinished work")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cleanup_retains_unpublished_commits_on_other_branches() {
+        let (root, config, repo, checkout) = prepared_cleanup_fixture("local-branch");
+        test_git(&checkout, ["checkout", "-b", "unfinished"]);
+        fs::write(checkout.join("src/lib.rs"), "pub fn unfinished() {}\n").unwrap();
+        test_git(&checkout, ["commit", "-am", "unfinished work"]);
+        let local_commit = repository_head_id(&checkout).unwrap();
+        test_git(&checkout, ["checkout", "main"]);
+        assert!(!working_tree_has_cleanup_data(&checkout).unwrap());
+        assert!(delete_exported_checkout(&config, &repo, None).is_err());
+        assert_eq!(
+            git_output(&checkout, ["rev-parse", "unfinished"])
+                .unwrap()
+                .trim(),
+            local_commit
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cleanup_retains_repositories_backing_linked_worktrees() {
+        let (root, config, repo, checkout) = prepared_cleanup_fixture("linked-worktree");
+        let linked = root.join("linked");
+        test_git(
+            &checkout,
+            ["worktree", "add", "--detach", linked.to_str().unwrap()],
+        );
+        assert!(!working_tree_has_cleanup_data(&checkout).unwrap());
+        assert!(delete_exported_checkout(&config, &repo, None).is_err());
+        assert!(git2::Repository::open(&linked).unwrap().head().is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cleanup_accepts_branch_and_tag_commits_already_on_a_remote() {
+        let (root, config, repo, checkout) = prepared_cleanup_fixture("published-history");
+        test_git(&checkout, ["branch", "local-alias"]);
+        test_git(&checkout, ["tag", "release"]);
+        assert!(delete_exported_checkout(&config, &repo, None).is_ok());
+        assert!(!checkout.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cleanup_retains_in_progress_operations_and_additional_refs() {
+        let (root, config, repo, checkout) = prepared_cleanup_fixture("git-state");
+        test_git(&checkout, ["update-ref", "refs/notes/fixture", "HEAD"]);
+        assert!(dry_run_checkout_cleanup_precheck(&config, &repo).is_err());
+        test_git(&checkout, ["update-ref", "-d", "refs/notes/fixture"]);
+        let head = repository_head_id(&checkout).unwrap();
+        fs::write(checkout.join(".git/MERGE_HEAD"), format!("{head}\n")).unwrap();
+        assert!(dry_run_checkout_cleanup_precheck(&config, &repo).is_err());
+        assert!(delete_exported_checkout(&config, &repo, None).is_err());
+        assert!(checkout.is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn prepared_cleanup_fixture(label: &str) -> (PathBuf, Config, Repo, PathBuf) {
+        let root = test_dir(&format!("gitbox-cleanup-{label}"));
+        let remote = create_committed_test_remote(&root);
+        let mut config = test_sync_config();
+        config.target_dir = Some(root.join("destination"));
+        config.prefer_https = true;
+        config.parquet = true;
+        config.delete_after_export = true;
+        let repo = test_repo_for_remote("acme/dataset", &remote);
+        assert!(matches!(
+            sync_repo(&config, &repo).unwrap(),
+            SyncResult::Cloned
+        ));
+        let checkout = repository_target_path(&config, &repo.full_name).unwrap();
+        test_git(&checkout, ["config", "user.email", "gitbox@example.test"]);
+        test_git(&checkout, ["config", "user.name", "gitbox test"]);
+        assert!(export_repository(&config, &repo, None).ready_for_cleanup);
+        (root, config, repo, checkout)
     }
 
     #[test]
