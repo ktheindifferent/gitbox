@@ -50,7 +50,7 @@ fn cleanup_export(Forge forge, ListedRepo row,text raw,path checkout,SyncOptions
 }
 fn read_public_head(text address,int remaining_ms) -> result<option<text>> {
     let data=http.get_public_bytes(address,"application/x-git-upload-pack-advertisement",16777216,remaining_ms)?;
-    match gitbox_storage.advertised_head_bytes(data) {
+    match advertised_head(data) {
         ok(head) {return ok(head);}
         err(reason) {return err(text_join(["invalid Git ref advertisement: ",reason],""));}
     }
@@ -74,7 +74,7 @@ fn probe_public_head(text remote,text name,text source) -> result<option<text>> 
     return err(text_join(["remote HEAD request failed for ",name," from ",source," after ",int_text(attempts)," attempt(s): ",last_error],""));
 }
 // Capture the manifest and both filesystem identities before hashing any output.
-struct ResumeFile(path file,gitbox_storage.FileStamp stamp);
+struct ResumeFile(path file,fs.FileStamp stamp);
 struct ResumeExport(text kind,path file,text status,text note,text commit,text fingerprint,list<ResumeFile> files);
 struct ResumeCandidate(ListedRepo row,text raw,text profile,text local_commit,list<ResumeExport> exports);
 struct ResumeHit(text head,list<ResumeExport> exports);
@@ -87,10 +87,10 @@ fn resume_manifest(path file) -> result<ResumeManifest> {
     return json.decode(encoding.text(fs.read_regular_bounded(file,1048576)?)?);
 }
 fn inspect_loose(Forge forge,ListedRepo row,text raw,SyncOptions options,text kind,text profile,path file,path sidecar) -> result<option<ResumeExport>> {
-    let output_stamp=gitbox_storage.file_stamp(file)?;
-    let manifest_stamp=gitbox_storage.file_stamp(sidecar)?;
+    let output_stamp=fs.file_stamp(file)?;
+    let manifest_stamp=fs.file_stamp(sidecar)?;
     let manifest=resume_manifest(sidecar)?;
-    if manifest.output_size!=gitbox_storage.stamp_size(output_stamp) || !is_hex(manifest.output_sha1,40) || !is_hex(manifest.commit_id,40) {return ok(none());}
+    if manifest.output_size!=output_stamp.size || !is_hex(manifest.output_sha1,40) || !is_hex(manifest.commit_id,40) {return ok(none());}
     let expected=export_fingerprint(forge,row,raw,manifest.commit_id,options,kind)?;
     let mut note="";
     if kind=="archive" {
@@ -105,7 +105,7 @@ fn inspect_loose(Forge forge,ListedRepo row,text raw,SyncOptions options,text ki
 }
 fn stamps_match(list<ResumeFile> watched) -> bool {
     for item in watched {
-        match gitbox_storage.file_stamp(item.file) {
+        match fs.file_stamp(item.file) {
             ok(current) {if current!=item.stamp {return false;}}
             err(reason) {return false;}
         }
@@ -114,7 +114,7 @@ fn stamps_match(list<ResumeFile> watched) -> bool {
 }
 fn loose_identity_matches(ResumeExport output,bool verify_digest) -> bool {
     if let ok(manifest)=resume_manifest(output.files[1].file) {
-        if manifest.fingerprint!=output.fingerprint || manifest.commit_id!=output.commit || manifest.output_size!=gitbox_storage.stamp_size(output.files[0].stamp) {return false;}
+        if manifest.fingerprint!=output.fingerprint || manifest.commit_id!=output.commit || manifest.output_size!=output.files[0].stamp.size {return false;}
         if !verify_digest {return true;}
         if let ok(digest)=fs.digest(output.file) {
             return manifest.output_size==digest.size && manifest.output_sha1==digest.sha1;
@@ -154,10 +154,10 @@ fn inspect_resume_output(Forge forge,ListedRepo row,text raw,SyncOptions options
     if let some(index)=state.index {
         if gitbox_storage.logical(index,forge.base,forge.provider,row.source,row.full_name) {return ok(none());}
     }
-    if !gitbox_storage.path_absent(file)? || !gitbox_storage.path_absent(sidecar)? {return ok(none());}
+    if fs.entry_exists(file)? || fs.entry_exists(sidecar)? {return ok(none());}
     let receipt=receipt_path(options.root,row.full_name)?;
-    if gitbox_storage.path_absent(receipt)? {return ok(none());}
-    let stamp=gitbox_storage.file_stamp(receipt)?;
+    if !fs.entry_exists(receipt)? {return ok(none());}
+    let stamp=fs.file_stamp(receipt)?;
     let mut commit="";
     match await_rust(gitbox_storage.receipt_commit_for_profile(receipt,profile))? {
         some(value) {commit=value;}
@@ -184,7 +184,7 @@ fn resolve_shard(Forge forge,ListedRepo row,text raw,SyncOptions options,ShardSt
     return ok(none());
 }
 fn checkout_absent(path root,text name) -> result<bool> {
-    return gitbox_storage.path_absent(checkout_target(root,name)?);
+    return ok(!fs.entry_exists(checkout_target(root,name)?)?);
 }
 fn prepare_resume(Forge forge,ListedRepo row,text raw,SyncOptions options,ShardState state) -> result<option<ResumeCandidate>> {
     if !checkout_absent(options.root,row.full_name)? {return ok(none());}
@@ -226,7 +226,7 @@ fn receipt_still_verified(Forge forge,ListedRepo row,SyncOptions options,ResumeE
     let id=gitbox_storage.identity(forge.base,forge.provider,row.source,row.full_name,head,profile)?;
     if !await_rust(gitbox_storage.verified_receipt(output.file,id))? {return ok(false);}
     let file=export_file(options.root,row.full_name,"parquet")?;
-    if !gitbox_storage.path_absent(file)? || !gitbox_storage.path_absent(export_manifest_path(file))? {
+    if fs.entry_exists(file)? || fs.entry_exists(export_manifest_path(file))? {
         return err(text_join(["filtered receipt ",fs.display(output.file)," conflicts with a loose Parquet output or manifest"],""));
     }
     return ok(stamps_match(output.files));

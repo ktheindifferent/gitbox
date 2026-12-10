@@ -10,9 +10,10 @@ PYTHON ?= python3
 SRC := src/rustv
 RV_SOURCES := $(sort $(wildcard $(SRC)/*.rv))
 GUI_SOURCES := $(sort $(wildcard $(SRC)/gui/*.rv)) $(SRC)/desktop_shared.rv
-EXPORT_MODULES := archive archive_policy dataset document_failure imported_export research
+EXPORT_MODULES := archive archive_policy dataset document_failure imported_export research training_text
 EXPORT_SOURCES := $(addprefix $(SRC)/,$(addsuffix .rv,$(EXPORT_MODULES)))
 SDK_VERSION := $(wildcard $(RUSTV_SDK)/sdk.version)
+TOOLCHAIN := build/rustv-toolchain
 MCP_TESTS := $(sort $(wildcard tests/gitbox_mcp_*.py))
 APP_SUITES := gitbox gitbox_cli gitbox_pagination gitbox_admin gitbox_discovery gitbox_metadata gitbox_dataset gitbox_shard_recovery gitbox_head_probe gitbox_resume
 
@@ -25,13 +26,24 @@ research-export: build/research-export
 build:
 	mkdir -p $@
 
-build/gitbox: $(RV_SOURCES) $(SDK_VERSION) | build
+# Executables embed the SDK path. An older SDK at a new location must relink too.
+.PHONY: FORCE
+FORCE:
+$(TOOLCHAIN): FORCE | build
+	@set -eu; stamp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$stamp"' EXIT; \
+	    compiler=$$(command -v "$(RUSTV)"); \
+	    { realpath "$$compiler"; realpath "$(RUSTV_SDK)"; \
+	      printf '%s\n' "$${RUSTV_RUNTIME_SDK:-}"; \
+	      sha256sum "$$compiler" "$(RUSTV_SDK)/sdk.version"; } > "$$stamp"; \
+	    if ! cmp -s "$$stamp" "$@"; then mv "$$stamp" "$@"; fi
+
+build/gitbox: $(SRC) $(RV_SOURCES) $(SDK_VERSION) $(TOOLCHAIN) | build
 	"$(RUSTV)" build $(RV_SOURCES) -o $@
 
-build/gitbox-gtk: $(GUI_SOURCES) $(SDK_VERSION) | build
+build/gitbox-gtk: $(SRC)/gui $(GUI_SOURCES) $(SDK_VERSION) $(TOOLCHAIN) | build
 	"$(RUSTV)" build $(GUI_SOURCES) -o $@
 
-build/research-export: examples/research_export.rv $(EXPORT_SOURCES) $(SDK_VERSION) | build
+build/research-export: examples/research_export.rv $(EXPORT_SOURCES) $(SDK_VERSION) $(TOOLCHAIN) | build
 	"$(RUSTV)" build examples/research_export.rv $(EXPORT_SOURCES) -o $@
 
 install: all

@@ -102,7 +102,7 @@ fn export_dataset(path source,path destination,DatasetMetadata origin,DatasetOpt
                 if generated || text.ends_with(name,".lock") {continue;}
                 match map_get(policy.locks,name) {some(lock) {continue;} none() {}}
                 match map_get(policy.extensions,ext) {
-                    some(artifact) {if !convert && (!binaries || !gitbox_storage.binary_allowed(entry.path)) {continue;}}
+                    some(allow_synopsis) {if !convert && (!binaries || !allow_synopsis) {continue;}}
                     none() {}
                 }
             }
@@ -156,7 +156,7 @@ fn export_dataset(path source,path destination,DatasetMetadata origin,DatasetOpt
     let mut synopsis_bytes=0;
     for candidate in candidates {
         let data=git.blob(repo,candidate.oid)?;
-        match await_rust(gitbox_storage.summarize(candidate.path,candidate.oid,data,candidate.language)) {
+        match dataset_binary_summary(candidate,data) {
             some(summary) {
                 let retained=encoding.bytes(summary.content);
                 let amount=bytes.len(retained);
@@ -178,6 +178,20 @@ fn export_dataset(path source,path destination,DatasetMetadata origin,DatasetOpt
     let written = parquet.write_with_mode(destination,dataset_schema(),[json.encode_record(row)?],export_file_mode())?;
     return ok(DatasetOutcome(stats,none(),conversions));
 }
+struct DatasetBinaryText(text content,text language);
+
+fn dataset_binary_summary(BinaryCandidate candidate, bytes data) -> option<DatasetBinaryText> {
+    if bytes.len(data)>67108864 {return none();}
+    if is_git_lfs_pointer(data) {return none();}
+    if let some(decoded)=decode_training_text(data) {
+        let language=if candidate.language=="" {text_join([decoded.encoding_name," text"],"")} else {candidate.language};
+        return some(DatasetBinaryText(decoded.content,language));
+    }
+    let hint=binary_format_hint(candidate.path,data);
+    let content=await_rust(gitbox_storage.raw_binary_summary(candidate.path,candidate.oid,data,hint));
+    return some(DatasetBinaryText(content,binary_synopsis_language(hint)));
+}
+
 fn document_error_category(text error) -> text {
     if text_contains(error,"signature differs") {return "type_mismatch";}
     if text_contains(error,"cannot find SDK document engines") || text_contains(error,"cannot start bundled document sandbox") {return "missing_tool";}

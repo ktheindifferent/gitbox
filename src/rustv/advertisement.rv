@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std bytes;
+use std encoding;
+use std text;
+
+fn advertisement_digit(int ch) -> option<int> {
+    if ch>=48 && ch<=57 {return some(ch-48);}
+    if ch>=65 && ch<=70 {return some(ch-65+10);}
+    if ch>=97 && ch<=102 {return some(ch-97+10);}
+    return none();
+}
+
+fn advertisement_ref_end(int ch) -> bool {return ch==0 || ch==10 || ch==13;}
+
+fn advertised_head(bytes body) -> result<option<text>> {
+    let size=bytes.len(body);
+    if size>16777216 {return err("response exceeds the 16777216 byte limit");}
+    let mut offset=0;
+    let mut announced=false;
+    let mut references=false;
+    let mut head: option<text> = none();
+    while offset<size {
+        if size-offset<4 {return err("truncated packet length");}
+        let header=bytes.index_range(body,offset,some(offset+4),false);
+        let mut length=0;
+        let mut i=0;
+        while i<4 {
+            match advertisement_digit(byte_at(header,i)) {
+                some(digit) {length=16*length+digit;}
+                none() {
+                    if let err(reason)=encoding.text(header) {return err("packet length is not ASCII");}
+                    return err("packet length is not hexadecimal");
+                }
+            }
+            i+=1;
+        }
+        offset+=4;
+        if length==0 {
+            if !announced {return err("missing git-upload-pack service announcement");}
+            if references {
+                if offset!=size {return err("data follows the terminal flush packet");}
+                return ok(head);
+            }
+            references=true;
+            continue;
+        }
+        if length<4 {
+            return err(text_join(["unexpected special packet ",text.ascii_lower(encoding.text(header)?)," in protocol v0 advertisement"],""));
+        }
+        if length>65520 {return err(text_join(["packet length ",int_text(length)," exceeds the Git protocol limit"],""));}
+        let start=offset;
+        offset+=length-4;
+        if offset>size {return err("packet payload exceeds response length");}
+        if !references {
+            if announced {return err("multiple service announcement packets");}
+            let service=bytes.index_range(body,start,some(offset),false);
+            if service!=encoding.bytes("# service=git-upload-pack") && service!=encoding.bytes("# service=git-upload-pack\n") {
+                return err("unexpected git-upload-pack service announcement");
+            }
+            announced=true;
+            continue;
+        }
+
+        let mut space=start;
+        while space<offset && byte_at(body,space)!=32 {space+=1;}
+        if space==offset {return err("reference packet has no object ID separator");}
+        let name=space+1;
+        if name==offset || advertisement_ref_end(byte_at(body,name)) {return err("reference packet has an empty reference name");}
+        let width=space-start;
+        if width!=40 && width!=64 {return err("reference packet has an invalid object ID");}
+        let raw=bytes.index_range(body,start,some(space),false);
+        let mut digit=0;
+        while digit<width {
+            if let none()=advertisement_digit(byte_at(raw,digit)) {return err("reference packet has an invalid object ID");}
+            digit+=1;
+        }
+        // Ref names are byte strings. Only HEAD needs interpretation.
+        if offset-name<4 {continue;}
+        if bytes.index_range(body,name,some(name+4),false)!=encoding.bytes("HEAD") {continue;}
+        if offset-name>4 && !advertisement_ref_end(byte_at(body,name+4)) {continue;}
+        if width==64 {return err("remote HEAD uses unsupported SHA-256 object IDs");}
+        let oid=text.ascii_lower(encoding.text(raw)?);
+        if oid=="0000000000000000000000000000000000000000" {return err("remote HEAD has the all-zero object ID");}
+        if let some(previous)=head {
+            if previous==oid {return err("duplicate HEAD reference");}
+            return err("conflicting HEAD references");
+        }
+        head=some(oid);
+    }
+    if !announced {return err("missing git-upload-pack service announcement");}
+    return err("advertisement is missing its terminal flush packet");
+}

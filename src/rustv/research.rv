@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use std json;
+use std encoding;
+use std text;
 use sdk gitbox_storage;
 
 json struct ResearchPolicy(int minimum, bool dangerous);
@@ -30,7 +32,13 @@ fn conversion_summary(ConversionStats stats) -> text {
 }
 
 fn research_profile(ResearchPolicy policy, text base) -> text {
-    return gitbox_storage.profile(base,policy.minimum,policy.dangerous);
+    if policy.minimum==0 && !policy.dangerous {return base;}
+    let enabled=if policy.dangerous {"true"} else {"false"};
+    let ruleset=if policy.dangerous {"gitbox-dangerous-prompts-v1"} else {"disabled"};
+    let canonical=text_join(["base=",base,"\nbytes=gitbox-retained-utf8-bytes-v1\nminimum=",
+        int_text(policy.minimum),"\ndangerous=",enabled,"\nruleset=",ruleset,"\n"],"");
+    let digest=encoding.sha1(encoding.bytes(canonical));
+    return text_join([base,"-research-v1-",text.truncate_utf8(digest,12)],"");
 }
 fn inspect_dataset(ResearchPolicy policy, DatasetRow row) -> result<option<gitbox_storage.Receipt>> {
     if policy.minimum==0 && !policy.dangerous {return ok(none());}

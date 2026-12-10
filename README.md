@@ -27,10 +27,15 @@ different owners do not collide.
 
 ## Build and install
 
-Extract the full RustV 0.0.1 SDK to a permanent location on x86-64 Linux. It contains the compiler, runtime, precompiled libraries, Git, Git LFS, document converters and desktop engines. Building Gitbox from this checkout works offline. [RustV downloads](https://github.com/ktheindifferent/RustV/releases/tag/v0.0.1)
+This branch builds against the unreleased RustV 0.0.2 development SDK on x86-64 GNU/Linux. Build the pinned toolchain once, then use its full SDK for the CLI, desktop and Cargo bindings. The SDK includes Git, Git LFS and the document and desktop engines. The SDK build requires Docker Buildx. [Compiler and SDK source](https://github.com/ktheindifferent/RustV/commit/692a89480889d59998dc36f71e77ec3fc7b01590)
 
 ```sh
-export RUSTV_SDK=/absolute/path/to/RustV-SDK
+git clone https://github.com/ktheindifferent/RustV.git ../RustV-gitbox-sdk
+git -C ../RustV-gitbox-sdk checkout --detach 692a89480889d59998dc36f71e77ec3fc7b01590
+make -C ../RustV-gitbox-sdk sdk-linux-full
+export RUSTV_SDK="$HOME/.local/share/rustv/gitbox-0.0.2-dev"
+mkdir -p "$RUSTV_SDK"
+tar -xzf ../RustV-gitbox-sdk/build/rustv-linux-full-sdk.tar.gz -C "$RUSTV_SDK"
 make gitbox gitbox-gtk research-export
 ./build/gitbox --help
 make install PREFIX="$HOME/.local"
@@ -1049,7 +1054,7 @@ between hosts that have the same `owner/repo` path.
 
 ## Rust crate integration
 
-Rust applications can continue to depend on this repository's `gitbox` crate. It exposes `archive`, `parquet_export`, `research`, `filter_receipt` and `parquet_shard`. The adapter embeds a matching RustV worker for application operations and shares the SDK's receipt and shard implementations. Building the adapter requires Cargo and the SDK. The standalone CLI builds directly from the RustV sources.
+Rust applications can continue to depend on this repository's `gitbox` crate. It exposes `archive`, `parquet_export`, `research`, `filter_receipt` and `parquet_shard`. The adapter embeds a matching RustV worker for application operations and shares the SDK's receipt and shard implementations. Building the adapter requires Cargo and the SDK. The CLI builds from RustV source and still links the SDK’s Gitbox-specific package for shard transactions, receipt persistence, guarded checkout removal and binary synopsis generation. Git advertisement parsing, research profile hashing, binary-format selection and UTF-16 training-text policy run in RustV.
 
 ```rust
 use gitbox::parquet_export::{

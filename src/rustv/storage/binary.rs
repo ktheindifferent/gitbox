@@ -2,7 +2,6 @@
 // Gitbox ac2fcf9f41c2f60adf087f3b9fd7b3af67173faf, src/parquet_export.rs
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, HashMap};
-const MAX_DOCUMENT_TEXT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BINARY_SYNOPSIS_BYTES: usize = 1024 * 1024;
 const MAX_BINARY_STRINGS: usize = 8192;
 const MAX_BINARY_STRING_CHARS: usize = 4096;
@@ -120,65 +119,15 @@ const BINARY_SYNOPSIS_SKIP_EXTENSIONS: &[&str] = &[
     "joblib",
     "keras",
 ];
-pub(super) fn decode_utf16_training_text(content: &[u8]) -> Option<(String, &'static str)> {
-    if content.len() < 16 || !content.len().is_multiple_of(2) {
-        return None;
-    }
-    let (bytes, little_endian, encoding) = if let Some(bytes) = content.strip_prefix(&[0xff, 0xfe])
-    {
-        (bytes, true, "UTF-16LE")
-    } else if let Some(bytes) = content.strip_prefix(&[0xfe, 0xff]) {
-        (bytes, false, "UTF-16BE")
-    } else {
-        let sample = &content[..content.len().min(16 * 1024)];
-        let pairs = sample.len() / 2;
-        if pairs < 8 {
-            return None;
-        }
-        let sample_pairs = sample.as_chunks::<2>().0;
-        let even_zeroes = sample_pairs.iter().filter(|pair| pair[0] == 0).count();
-        let odd_zeroes = sample_pairs.iter().filter(|pair| pair[1] == 0).count();
-        if odd_zeroes * 10 >= pairs * 6 && even_zeroes * 10 <= pairs * 2 {
-            (content, true, "UTF-16LE")
-        } else if even_zeroes * 10 >= pairs * 6 && odd_zeroes * 10 <= pairs * 2 {
-            (content, false, "UTF-16BE")
-        } else {
-            return None;
-        }
-    };
-    if !bytes.len().is_multiple_of(2) {
-        return None;
-    }
-    let units = bytes.as_chunks::<2>().0.iter().map(|pair| {
-        if little_endian {
-            u16::from_le_bytes([pair[0], pair[1]])
-        } else {
-            u16::from_be_bytes([pair[0], pair[1]])
-        }
-    });
-    let mut decoded = char::decode_utf16(units)
-        .collect::<Result<String, _>>()
-        .ok()?;
-    if decoded.starts_with('\u{feff}') {
-        decoded.remove(0);
-    }
-    if decoded.len() > MAX_DOCUMENT_TEXT_BYTES
-        || decoded.chars().any(|character| {
-            character == '\0'
-                || (character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
-        })
-    {
-        return None;
-    }
-    let non_whitespace = decoded
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .count();
-    let alphanumeric = decoded
-        .chars()
-        .filter(|character| character.is_alphanumeric())
-        .count();
-    (non_whitespace >= 32 && alphanumeric >= 8).then_some((decoded, encoding))
+#[allow(unused, nonstandard_style)]
+pub(super) mod training_text {
+    use rustv_std::prelude::*;
+    include!(env!("RUSTV_GITBOX_TRAINING_TEXT_RS"));
+}
+
+pub(super) fn decode_utf16_training_text(content: std::sync::Arc<[u8]>) -> Option<(String, String)> {
+    let text = rustv_std::block_on(training_text::rv_decode_training_text(content))?;
+    Some((text.p_content, text.p_encoding_name))
 }
 
 #[derive(Debug, Clone)]
@@ -197,7 +146,7 @@ struct BinaryStrings {
     total_runs: usize,
 }
 
-pub(super) fn binary_synopsis(path: &str, oid: &str, content: &[u8]) -> String {
+pub(super) fn binary_synopsis(path: &str, oid: &str, content: &[u8], format_hint: &str) -> String {
     let nonzero_bytes = content.iter().filter(|byte| **byte != 0).count();
     let zero_bytes = content.len().saturating_sub(nonzero_bytes);
     let printable_ascii_bytes = content
@@ -229,7 +178,7 @@ nonzero_bytes: {nonzero_bytes}\n\
 printable_ascii_bytes: {printable_ascii_bytes}\n\
 entropy_bits_per_byte: {:.3}\n\
 extracted_string_runs: {}\n\n",
-        binary_format_hint(path, content),
+        format_hint,
         content.len(),
         raw_hasher.finalize(),
         binary_entropy(content),
@@ -598,44 +547,6 @@ fn append_hexdump(output: &mut String, content: &[u8], start: usize, length: usi
             });
         }
         output.push_str("|\n");
-    }
-}
-
-fn binary_format_hint(path: &str, content: &[u8]) -> &'static str {
-    let filename = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    if content
-        .get(0x78..0x80)
-        .is_some_and(|magic| magic == [0x1c, 0x5f, 0x00, 0x00, 0xf5, 0xc1, 0xf5, 0xc1])
-    {
-        "Windows Common Log File System (CLFS) base log"
-    } else if (filename.contains("fstxlogcontainer") || filename.contains("fstxktmlogcontainer"))
-        && content.starts_with(&[0x15, 0x00, 0x01, 0x00])
-    {
-        "Windows Common Log File System (CLFS) container"
-    } else if content.starts_with(b"LOGG") && filename.ends_with(".blf") {
-        "Vector Binary Logging Format (BLF)"
-    } else if content.starts_with(b"\x7fELF") {
-        "ELF executable/object"
-    } else if content.starts_with(b"MZ") {
-        "DOS/Windows executable"
-    } else if content.starts_with(b"\0asm") {
-        "WebAssembly module"
-    } else if content.starts_with(b"\xca\xfe\xba\xbe") {
-        "Java class"
-    } else if content.starts_with(b"SQLite format 3\0") {
-        "SQLite database"
-    } else if content.iter().all(|byte| *byte == 0) {
-        "zero-filled binary artifact"
-    } else {
-        "unknown binary artifact"
-    }
-}
-
-pub(super) fn binary_synopsis_language(path: &str, content: &[u8]) -> &'static str {
-    if binary_format_hint(path, content).contains("CLFS") {
-        "Windows CLFS binary synopsis"
-    } else {
-        "Binary artifact synopsis"
     }
 }
 

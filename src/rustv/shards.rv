@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use sdk gitbox_storage;
 use std fs;
+use std text;
 
 struct ShardState(option<gitbox_storage.Index> index, int shards_written, int rows_superseded, int parts_rewritten);
 
@@ -83,9 +84,33 @@ fn finish_shards(Forge forge, SyncOptions options, SyncSummary previous) -> resu
         }
     }
 }
+fn has_loose_parquet(path root) -> result<bool> {
+    let kind=fs.link_kind(root)?;
+    if kind=="missing" {return ok(false);}
+    if kind!="directory" {return err(text_join(["Parquet dataset root ",fs.display(root)," is not a safe directory"],""));}
+    let mut pending=[root];
+    let mut found=false;
+    while list_len(pending)>0 {
+        if let some(dir)=list_pop(pending) {
+            for entry in fs.entries(dir)? {
+                if entry.kind=="link" {
+                    return err(text_join(["symbolic links are not allowed in the Parquet dataset: ",fs.display(entry.path)],""));
+                }
+                if entry.kind=="directory" {
+                    if let some(name)=fs.file_name(entry.path) {
+                        if !text.starts_with(fs.display(name),".") {push(pending,entry.path);}
+                    }
+                } else if entry.kind=="file" && fs.extension(entry.path)==some(path("parquet")) {
+                    found=true;
+                }
+            }
+        }
+    }
+    return ok(found);
+}
 fn pack_shards(Forge forge, path root, path output, SyncSummary previous) -> result<SyncSummary> {
     let mut summary=previous;
-    if !await_rust(gitbox_storage.has_inputs(root))? {
+    if !has_loose_parquet(root)? {
         let event=report_shard(forge,"unchanged",output,"no loose per-repository Parquet files to combine")?;
         return ok(summary);
     }

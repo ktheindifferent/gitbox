@@ -38,6 +38,8 @@ fn main() {
                     manifest.parent().unwrap().to_owned()
                 }
             });
+        // Cargo must also notice modules added after the worker was built.
+        println!("cargo:rerun-if-changed={}", source.display());
         let mut sources: Vec<_> = fs::read_dir(&source)
             .expect("read Gitbox RustV sources")
             .map(|e| e.unwrap().path())

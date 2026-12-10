@@ -10,6 +10,8 @@ fn archive_policy() -> ArchivePolicy {
         "target", "third-party", "third_party", "vendor", "vendors", "venv"
     ] { put(dirs, item, true); }
     let mut extensions = map<text,bool>();
+    // All listed extensions are excluded from compressed source archives.
+    // The value selects which may contribute a binary synopsis to a dataset.
     for item in [
         "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp",
         "ico", "icns", "psd", "avif", "heic", "heif", "jxl", "mp3",
@@ -19,14 +21,16 @@ fn archive_policy() -> ArchivePolicy {
         "fon", "fnt", "zip", "tar", "gz", "bz2", "xz", "zst",
         "7z", "rar", "tgz", "tbz", "tbz2", "txz", "jar", "war",
         "cab", "cpio", "lz", "lz4", "br", "whl", "egg", "gem",
+        "deb", "rpm", "apk", "msi", "dmg", "iso", "pdf", "doc",
+        "docx", "parquet", "arrow", "feather", "duckdb", "dbf", "realm", "pt",
+        "pth", "onnx", "safetensors", "ckpt", "pkl", "pickle", "h5", "hdf5",
+        "pb", "tflite", "gguf", "npy", "npz", "ggml", "joblib", "keras"
+    ] { put(extensions, item, false); }
+    for item in [
         "exe", "dll", "so", "dylib", "a", "lib", "o", "obj",
-        "class", "pyc", "pyo", "wasm", "beam", "elc", "deb", "rpm",
-        "apk", "msi", "dmg", "iso", "pdb", "rlib", "rmeta", "dex",
-        "aar", "node", "pdf", "doc", "docx", "xls", "xlsx", "ppt",
-        "pptx", "db", "sqlite", "sqlite3", "mdb", "accdb", "parquet", "arrow",
-        "feather", "duckdb", "dbf", "realm", "bin", "pt", "pth", "onnx",
-        "safetensors", "ckpt", "pkl", "pickle", "h5", "hdf5", "pb", "tflite",
-        "gguf", "npy", "npz", "ggml", "joblib", "keras"
+        "class", "pyc", "pyo", "wasm", "beam", "elc", "pdb", "rlib",
+        "rmeta", "dex", "aar", "node", "xls", "xlsx", "ppt", "pptx",
+        "db", "sqlite", "sqlite3", "mdb", "accdb", "bin"
     ] { put(extensions, item, true); }
     let mut locks = map<text,bool>();
     for item in [

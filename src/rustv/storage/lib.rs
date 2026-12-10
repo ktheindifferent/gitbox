@@ -130,6 +130,14 @@ pub struct BinaryText {
     pub p_content: String,
     pub p_language: String,
 }
+pub fn raw_binary_summary(
+    path: String,
+    oid: String,
+    data: std::sync::Arc<[u8]>,
+    format_hint: String,
+) -> TaskFuture<String> {
+    Box::pin(worker(move || binary::binary_synopsis(&path, &oid, &data, &format_hint)))
+}
 pub fn summarize(
     path: String,
     oid: String,
@@ -140,7 +148,7 @@ pub fn summarize(
         if data.len() > 64 * 1024 * 1024 || binary::is_git_lfs_pointer(&data) {
             return None;
         }
-        let (p_content, p_language) = match binary::decode_utf16_training_text(&data) {
+        let (p_content, p_language) = match binary::decode_utf16_training_text(data.clone()) {
             Some((decoded, encoding)) => (
                 decoded,
                 if source_language.is_empty() {
@@ -149,10 +157,12 @@ pub fn summarize(
                     source_language
                 },
             ),
-            None => (
-                binary::binary_synopsis(&path, &oid, &data),
-                binary::binary_synopsis_language(&path, &data).to_owned(),
-            ),
+            None => {
+                let hint = rustv_std::block_on(binary::training_text::rv_binary_format_hint(path.clone(), data.clone()));
+                let content = binary::binary_synopsis(&path, &oid, &data, &hint);
+                let language = rustv_std::block_on(binary::training_text::rv_binary_synopsis_language(hint));
+                (content, language)
+            }
         };
         Some(BinaryText {
             p_content,
