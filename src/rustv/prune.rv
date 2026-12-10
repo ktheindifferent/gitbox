@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use sdk gitbox_storage;
+use std fs;
+use std text;
+
+fn prune_local(Forge forge, SyncOptions options, map<text,bool> remote_names) -> result<int> {
+    let local=await_rust(gitbox_storage.checkouts(options.root))?;
+    let mut count=0;
+    for checkout in local {
+        let name=checkout.name;
+        if forge.owner!="" && !text.starts_with(text.ascii_lower(name),text_join([text.ascii_lower(forge.owner),"/"],"")) {continue;}
+        match map_get(remote_names,name) {some(exists) {continue;} none() {}}
+        let output=fs.checked_join(options.root,name)?;
+        let mut status="candidate";
+        if options.confirm {
+            if options.dry_run {status="would_prune";}
+            else {let removed=await_rust(gitbox_storage.remove_checkout(checkout))?;status="pruned";}
+        }
+        if forge.output_json {let event=sync_event(forge,"prune",name,status,fs.display(output),"")?;}
+        else {print(text_join([if options.confirm {"prune"} else {"prune-candidate"},fs.display(output)]," "));}
+        count=count+1;
+    }
+    if count==0 {
+        if forge.output_json {let event=sync_event(forge,"prune","","ok","","no local-only repositories")?;}
+        else {print("prune ok no local-only repositories");}
+    } else if !options.confirm {
+        let message=text_join(["found",int_text(count),"local-only repository path(s); add --confirm-prune to remove them"]," ");
+        if forge.output_json {let event=sync_event(forge,"prune","","found","",message)?;} else {print(text_join(["prune",message]," "));}
+    }
+    return ok(count);
+}

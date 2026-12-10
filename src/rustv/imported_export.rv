@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Generated from pinned Gitbox ac2fcf9 src/parquet_export.rs by rustv-import.
+use std bytes;
+use std fs;
+use std text;
+enum DocumentKind {
+    Pdf,
+    Word,
+    OpenDocument,
+    RichText,
+    Ebook,
+}
+
+fn valid_snapshot_commit_id(text value) -> bool {
+    return ((text.byte_len(value) == 40) && text.ascii_hex(value));
+}
+
+fn research_base_profile(text profile) -> option<text> {
+    let rustvimport_0 = text.rsplit_once(profile, "-research-v1-")?;
+    let base = rustvimport_0.first;
+    let digest = rustvimport_0.second;
+    return bool_then_some(((text.byte_len(digest) == 12) && text.ascii_hex(digest)), base);
+}
+
+fn safe_path_component(text component) -> bool {
+    return (((!((component == "")) && (component != ".")) && (component != "..")) && !(text.contains_any(component, [47, 92, 0])));
+}
+
+fn is_training_text(bytes content) -> bool {
+    return (bytes.valid_utf8(content) && !(bytes.contains_any(content, hex"0001020304050607080e0f101112131415161718191a1b1c1d1e1f7f")));
+}
+
+fn is_git_lfs_pointer(bytes content) -> bool {
+    return (bytes.starts_with(content, b"version https://git-lfs.github.com/spec/v1\n") && bytes.contains_window(content, 11, b"oid sha256:"));
+}
+
+fn document_kind_for_path(text rustvimport_param_path) -> option<DocumentKind> {
+    let extension = text.ascii_lower(text.rsplit_once(text.last_segment(rustvimport_param_path, "/"), ".")?.second);
+    let rustvimport_1 = extension;
+    if (rustvimport_1 == "pdf") {
+        return some(DocumentKind::Pdf);
+    }
+    if (rustvimport_1 == "doc") || (rustvimport_1 == "docx") {
+        return some(DocumentKind::Word);
+    }
+    if (rustvimport_1 == "odt") {
+        return some(DocumentKind::OpenDocument);
+    }
+    if (rustvimport_1 == "rtf") {
+        return some(DocumentKind::RichText);
+    }
+    if (rustvimport_1 == "epub") || (rustvimport_1 == "mobi") || (rustvimport_1 == "azw") || (rustvimport_1 == "azw3") || (rustvimport_1 == "fb2") || (rustvimport_1 == "chm") {
+        return some(DocumentKind::Ebook);
+    }
+    return none();
+}
+
+fn generated_filename(text rustvimport_param_path) -> bool {
+    let filename = text.ascii_lower(text.last_segment(rustvimport_param_path, "/"));
+    return (text.ends_with(filename, ".map") || (if let some(rustvimport_2) = text.rsplit_once(filename, ".") { text.ends_with(rustvimport_2.first, ".min") } else { false }));
+}
+
+fn usable_parent(path output_path) -> result<path,text> {
+    let rustvimport_4 = (if let some(rustvimport_3) = fs.file_name(output_path) { ok(rustvimport_3) } else { err(text_join(["Parquet output must name a file: ", fs.display(output_path)], "")) })?;
+    let rustvimport_5 = fs.parent(output_path);
+    if let some(parent) = rustvimport_5 {
+        if !(fs.empty(parent)) {
+            return ok(parent);
+        }
+    }
+    return ok(path("."));
+}

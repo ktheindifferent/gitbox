@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Gitbox archive policy. Lists match the pinned upstream revision.
+struct ArchivePolicy(map<text,bool> dirs, map<text,bool> extensions, map<text,bool> locks);
+fn archive_policy() -> ArchivePolicy {
+    let mut dirs = map<text,bool>();
+    for item in [
+        ".cache", ".dart_tool", ".git", ".gradle", ".idea", ".mypy_cache", ".next", ".nuxt",
+        ".pytest_cache", ".ruff_cache", ".terraform", ".tox", ".venv", "__pycache__", "bin", "bower_components",
+        "build", "cache", "coverage", "dist", "generated", "node_modules", "obj", "out",
+        "target", "third-party", "third_party", "vendor", "vendors", "venv"
+    ] { put(dirs, item, true); }
+    let mut extensions = map<text,bool>();
+    for item in [
+        "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp",
+        "ico", "icns", "psd", "avif", "heic", "heif", "jxl", "mp3",
+        "wav", "flac", "ogg", "oga", "m4a", "aac", "mp4", "mov",
+        "avi", "mkv", "webm", "mpeg", "mpg", "3gp", "opus", "ogv",
+        "m4v", "flv", "wmv", "ttf", "otf", "woff", "woff2", "eot",
+        "fon", "fnt", "zip", "tar", "gz", "bz2", "xz", "zst",
+        "7z", "rar", "tgz", "tbz", "tbz2", "txz", "jar", "war",
+        "cab", "cpio", "lz", "lz4", "br", "whl", "egg", "gem",
+        "exe", "dll", "so", "dylib", "a", "lib", "o", "obj",
+        "class", "pyc", "pyo", "wasm", "beam", "elc", "deb", "rpm",
+        "apk", "msi", "dmg", "iso", "pdb", "rlib", "rmeta", "dex",
+        "aar", "node", "pdf", "doc", "docx", "xls", "xlsx", "ppt",
+        "pptx", "db", "sqlite", "sqlite3", "mdb", "accdb", "parquet", "arrow",
+        "feather", "duckdb", "dbf", "realm", "bin", "pt", "pth", "onnx",
+        "safetensors", "ckpt", "pkl", "pickle", "h5", "hdf5", "pb", "tflite",
+        "gguf", "npy", "npz", "ggml", "joblib", "keras"
+    ] { put(extensions, item, true); }
+    let mut locks = map<text,bool>();
+    for item in [
+        "bun.lockb", "cargo.lock", "composer.lock", "flake.lock", "gemfile.lock", "go.sum", "package-lock.json", "pipfile.lock",
+        "pnpm-lock.yaml", "poetry.lock", "uv.lock", "yarn.lock"
+    ] { put(locks, item, true); }
+    return ArchivePolicy(dirs, extensions, locks);
+}

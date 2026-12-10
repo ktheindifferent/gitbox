@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std process;
+fn lines(list<path> argv) -> result<int> {
+    let child=process.start_program(argv[0],[path("--stream")])?;
+    while true {
+        if let some(line)=process.next_line(child)? {print(line);}
+        else {return process.finish(child);}
+    }
+    return ok(1);
+}
+fn main() -> int {
+    match lines(args()) {ok(code) {return code;} err(reason) {stderr(reason);return 1;}}
+}

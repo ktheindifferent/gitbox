@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std fs;
+use std git;
+use std json;
+use std task;
+use std text;
+
+struct McpIndexControl(task.Signals cancelled,text request,option<json.Value> token,McpOutput output);
+json struct McpIndexProgress(json.Value progressToken,f64 progress,int total,text message);
+fn mcp_check_request(option<McpIndexControl> control) -> result<unit> {
+    if let some(ctl)=control {
+        if task.marked(ctl.cancelled,ctl.request) || task.marked(ctl.cancelled,"") {return err("Request cancelled");}
+    }
+    return ok(());
+}
+fn mcp_index_progress(option<McpIndexControl> control,f64 position,text detail) -> result<unit> {
+    mcp_check_request(control)?;
+    if let some(ctl)=control {
+        if let some(token)=ctl.token {return mcp_notify(ctl.output,"notifications/progress",json.value(McpIndexProgress(token,position,100,detail))?);}
+    }
+    return ok(());
+}
+fn mcp_refresh_index(McpWorkspace ws,json.Value args,McpRetrievalState state,option<McpIndexControl> control) -> result<json.Value> {
+    mcp_argument_keys(args,["force"])?;
+    let mut force=false;
+    if let some(value)=json.get(args,"force") {
+        if !json.is_null(value) {force=option_ok_or(json.bool(value),"force must be a boolean")?;}
+    }
+    task.cache_clear(state.global);
+    task.cache_clear(state.shards);
+    task.cache_clear(state.catalogs);
+    if let err(reason)=mcp_metric_event(ws,"invalidations") {stderr(text_join(["[gitbox-mcp] warning:",reason]," "));}
+    let index=mcp_build_global(ws,state,force,control)?;
+    if let some(ctl)=control {mcp_notify(ctl.output,"notifications/resources/list_changed",json.parse("{}")?)?;}
+    let stats=index.stats.report;
+    let summary=text_join(["Refreshed Gitbox index: ",int_text(stats.repositories)," repositories, ",int_text(stats.files)," files, ",int_text(stats.chunks)," chunks, ",int_text(stats.symbols)," symbols, ",int_text(stats.utf8_bytes)," UTF-8 bytes in ",mcp_index_seconds(stats.elapsed_ms),"s."],"");
+    return mcp_success(summary,json.value(stats)?);
+}
+
+json struct McpGraphCounts(int resolved_edges,int all_edges,int contracts);
+json struct McpIngestionCounts(int exact_semantic_facts,int engineering_artifact_facts);
+json struct McpSemanticCounts(text engine,int documents,int vocabulary,bool network_used);
+json struct McpDiagnosticIndex(path path,bool loaded,bool verified);
+json struct McpDiagnosticContexts(path path,int active);
+json struct McpDiagnosticSecurity(bool secret_redaction,bool prompt_injection_scan,bool retrieved_content_is_untrusted);
+json struct McpDiagnostics(text server_version,text protocol_version,path target,option<path> collection_file,list<path> roots,option<text> git_version,McpIndexStatus cache,McpIndexSummary index,McpGraphCounts graph,McpIngestionCounts ingestion,McpSemanticCounts semantic,McpDiagnosticIndex hot_index,McpDiagnosticContexts context_packs,McpDiagnosticSecurity security,list<text> warnings);
+
+fn mcp_diagnostics(McpWorkspace ws,json.Value args,McpRetrievalState state,option<McpIndexControl> control) -> result<json.Value> {
+    mcp_argument_keys(args,list<text>())?;
+    let path_name=mcp_index_cache_path(ws)?;
+    let cache=(mcp_build_controlled_index(ws,path_name,false,false,none(),control)?).status;
+    let index=if let some(cached)=task.cache_get(state.global,"index") {cached} else {mcp_build_global(ws,state,false,control)?};
+    let stats=index.stats.report;
+    let graph=mcp_dependency_graph(ws,index.files);
+    let mut resolved=0;
+    for edge in graph.edges {if let some(target)=edge.to_repository {resolved+=1;}}
+    let mut exact=0;
+    let mut engineering=0;
+    for file in index.files {
+        exact+=list_len(file.exact_facts);
+        engineering+=list_len(file.engineering_facts);
+    }
+    let corpus=mcp_corpus(index.files);
+    let semantic=McpSemanticCounts("local_distributional_v1",corpus.documents,list_len(map_keys(mcp_vocabulary(corpus))),false);
+    let mut warnings=list<text>();
+    if cache.changed_or_new_files>0 || cache.deleted_files>0 {push(warnings,"cache changed while diagnostics ran; the next retrieval refreshes it");}
+    if stats.prompt_injection_files>0 {push(warnings,text_join([int_text(stats.prompt_injection_files)," indexed files carry heuristic prompt-injection labels"],""));}
+    let source=if fs.is_directory(ws.target)? {fs.join(ws.target,".gitbox-mcp.toml")} else {ws.target};
+    let mut collection=none();
+    if fs.exists(source)? && !fs.is_directory(source)? {collection=some(source);}
+    let mut git_version=none();
+    if let ok(version)=git.engine_version(sdk_path()) {git_version=some(version);}
+    let safety=mcp_member(ws.config,"security",json.parse("{}")?);
+    let security=McpDiagnosticSecurity(mcp_flag(safety,"redact_secrets",true)?,mcp_flag(safety,"scan_prompt_injection",true)?,true);
+    let context_file=fs.join(mcp_data_directory(ws)?,"contexts.json");
+    let diagnostic=McpDiagnostics("0.1.0","2025-11-25",ws.target,collection,ws.roots,git_version,cache,stats,McpGraphCounts(resolved,list_len(graph.edges),list_len(graph.contracts)),McpIngestionCounts(exact,engineering),semantic,McpDiagnosticIndex(path(cache.hot_cache_path),true,true),McpDiagnosticContexts(context_file,mcp_context_count(context_file)),security,warnings);
+    let label=text_join(["Gitbox MCP diagnostics: ",int_text(stats.repositories)," repositories, ",int_text(stats.files)," files, ",int_text(stats.chunks)," chunks; cache ",stats.cache_path,"; ",int_text(list_len(warnings))," warning(s)."],"");
+    return mcp_success(label,json.value(diagnostic)?);
+}

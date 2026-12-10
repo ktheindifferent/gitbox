@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std fs;
+use std env;
+use std git;
+use std json;
+use std text;
+use std encoding;
+use std time;
+use std regex;
+
+json struct McpMemoryCitation(text repository,text path,option<int> line);
+json struct McpMemoryEntry(text id,text fact,option<text> repository,list<McpMemoryCitation> citations,text confidence,option<text> source_revision,option<text> recorded_head,int created_unix_seconds,int updated_unix_seconds,option<int> expires_unix_seconds);
+json struct McpMemoryStore(int version,list<McpMemoryEntry> entries);
+json struct McpMemoryStored(McpMemoryEntry entry,path path);
+json struct McpMemoryRemoved(text id,bool removed);
+json struct McpMemoryItem(McpMemoryEntry entry,bool stale);
+json struct McpMemoryResults(option<text> query,option<text> repository,bool include_stale,list<McpMemoryItem> entries,path path);
+
+fn mcp_data_directory(McpWorkspace ws) -> result<path> {
+    let mut base=option_unwrap_or(env.path("TMPDIR"),path("/tmp"));
+    if let some(home)=env.path("HOME") {base=fs.join(home,".local/share");}
+    if let some(data)=env.path("XDG_DATA_HOME") {base=data;}
+    let key=encoding.sha1(encoding.bytes(text_join(["gitbox-mcp-target-v1",encoding.text(hex"00")?,fs.display(ws.target)],"")));
+    return ok(fs.join(fs.join(base,"gitbox/mcp"),key));
+}
+fn mcp_load_memory(path file) -> result<McpMemoryStore> {
+    if fs.link_kind(file)?=="missing" {return ok(McpMemoryStore(1,list<McpMemoryEntry>()));}
+    let raw=encoding.text(fs.read_regular_bounded(file,4194304)?)?;
+    let store: McpMemoryStore=json.decode(raw)?;
+    if store.version!=1 {return err(text_join(["unsupported project memory version",int_text(store.version),"in",fs.display(file)]," "));}
+    return ok(store);
+}
+fn mcp_save_memory(path file,map<text,McpMemoryEntry> table) -> result<unit> {
+    let mut entries=list<McpMemoryEntry>();
+    for key in map_keys(table) {if let some(entry)=map_get(table,key) {push(entries,entry);}}
+    let raw=json.encode_record_pretty(McpMemoryStore(1,entries))?;
+    if text.byte_len(raw)>4194304 {return err("project memory would exceed the 4 MiB safety limit");}
+    return fs.replace_text_with_mode(file,raw,0o600);
+}
+fn mcp_memory_id(text fact,option<text> repo) -> result<text> {
+    let sep=encoding.text(hex"00")?;
+    let digest=encoding.sha1(encoding.bytes(text_join(["gitbox-project-memory",option_unwrap_or(repo,""),text.trim(fact)],sep)));
+    return ok(text_join(["memory:",digest],""));
+}
+fn mcp_memory_head(McpWorkspace ws,option<text> name) -> option<text> {
+    if let some(label)=name {if let ok(repo)=mcp_repo(ws,label) {if !repo.artifact {return git.head_commit(repo.root);}}}
+    return none();
+}
+fn mcp_remember(McpWorkspace ws,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,["id","fact","repository","citations","confidence","source_revision","expires_unix_seconds"])?;
+    let fact=mcp_required_text(args,"fact")?;
+    if !mcp_printable(fact,4000) {return err("fact must be 1-4000 printable characters");}
+    if mcp_sanitize(fact).count>0 {return err("project memory rejected text that resembles a secret; store a non-secret summary instead");}
+    let name=mcp_optional_text(args,"repository")?;
+    let mut git_repo=false;
+    if let some(label)=name {let repo=mcp_repo(ws,label)?;git_repo=!repo.artifact;}
+    let confidence=option_unwrap_or(mcp_optional_text(args,"confidence")?,"confirmed");
+    if !cli_one_of(confidence,["confirmed","inferred"]) {return err("confidence must be confirmed or inferred");}
+    let revision=mcp_optional_text(args,"source_revision")?;
+    if let some(value)=revision {
+        if text.byte_len(value)>256 || text.starts_with(value,"-") || text.has_control(value) {return err("source_revision must be a revision of at most 256 bytes and cannot start with a hyphen or contain control characters");}
+        if !git_repo {return err("source_revision requires a Git repository");}
+    }
+    let mut expires: option<int> = none();
+    match mcp_optional_int(args,"expires_unix_seconds") {ok(value) {expires=value;} err(reason) {return err("expires_unix_seconds must be an integer");}}
+    let mut citations=list<McpMemoryCitation>();
+    let items=mcp_member(args,"citations",json.parse("[]")?);
+    let mut values=list<json.Value>();
+    match json.array(items) {ok(array) {values=array;} err(reason) {return err("citations must be an array");}}
+    if list_len(values)>20 {return err("citations may contain at most 20 entries");}
+    for raw in values {
+        mcp_argument_keys(raw,["repository","path","line"])?;
+        let repo=mcp_repo(ws,mcp_required_text(raw,"repository")?)?;
+        let relative=mcp_required_text(raw,"path")?;
+        mcp_relative_path(relative)?;
+        if !mcp_path_allowed(ws,relative) {return err(text_join(["citation path ",text.debug_literal(relative)," is excluded or sensitive"],""));}
+        let line=mcp_optional_int(raw,"line")?;
+        if let some(n)=line {if n==0 {return err("citation lines must be at least 1");}}
+        let info=fs.scoped_file_info(repo.root,relative)?;
+        push(citations,McpMemoryCitation(repo.name,relative,line));
+    }
+    let supplied=mcp_optional_text(args,"id")?;
+    if let some(s)=supplied {
+        if !regex.is_match(regex.compile("^[A-Za-z0-9:_-]{1,128}$")?,s) {return err("id must contain 1-128 ASCII letters, digits, colons, hyphens, or underscores");}
+    }
+    let id=option_unwrap_or(supplied,mcp_memory_id(fact,name)?);
+    let dir=mcp_data_directory(ws)?;
+    let made=fs.create_dirs(dir)?;
+    let file=fs.join(dir,"memory.json");
+    let lock=fs.lock_dir(dir)?;
+    let store=mcp_load_memory(file)?;
+    let now=time.unix_ms()?/1000;
+    let mut table=map<text,McpMemoryEntry>();
+    let mut created=now;
+    for entry in store.entries {put(table,entry.id,entry);if entry.id==id {created=entry.created_unix_seconds;}}
+    let entry=McpMemoryEntry(id,text.trim(fact),name,citations,confidence,revision,mcp_memory_head(ws,name),created,now,expires);
+    put(table,id,entry);
+    if list_len(map_keys(table))>1000 {return err("project memory is limited to 1000 entries");}
+    mcp_save_memory(file,table)?;
+    return mcp_success(text_join(["Remembered local project fact ",id,"."],""),json.value(McpMemoryStored(entry,file))?);
+}
+fn mcp_forget(McpWorkspace ws,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,["id"])?;
+    let id=mcp_required_text(args,"id")?;
+    let dir=mcp_data_directory(ws)?;
+    let made=fs.create_dirs(dir)?;
+    let lock=fs.lock_dir(dir)?;
+    let file=fs.join(dir,"memory.json");
+    let store=mcp_load_memory(file)?;
+    let mut table=map<text,McpMemoryEntry>();
+    let mut found=false;
+    for entry in store.entries {if entry.id==id {found=true;} else {put(table,entry.id,entry);}}
+    if !found {return err(text_join(["project memory entry ",text.debug_literal(id)," does not exist"],""));}
+    mcp_save_memory(file,table)?;
+    return mcp_success(text_join(["Forgot local project fact ",id,"."],""),json.value(McpMemoryRemoved(id,true))?);
+}
+fn mcp_query_terms(text query) -> list<text> {return mcp_terms(query,24);}
+fn mcp_memory_list(McpWorkspace ws,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,["query","repository","include_stale"])?;
+    let query=mcp_optional_text(args,"query")?;
+    if let some(q)=query {if text.byte_len(q)>1024 {return err("query is too long; maximum is 1024 bytes");} if text.has_control(q) {return err("query cannot contain control characters");}}
+    let name=mcp_optional_text(args,"repository")?;
+    if let some(label)=name {let repo=mcp_repo(ws,label)?;}
+    let mut include=false;
+    if let some(raw)=json.get(args,"include_stale") {if !json.is_null(raw) {
+        if let some(flag)=json.bool(raw) {include=flag;} else {return err("include_stale must be a boolean");}
+    }}
+    let file=fs.join(mcp_data_directory(ws)?,"memory.json");
+    let terms=mcp_query_terms(option_unwrap_or(query,""));
+    let now=time.unix_ms()?/1000;
+    let mut rows=list<McpMemoryItem>();
+    let mut lines=list<text>();
+    for entry in mcp_load_memory(file)?.entries {
+        if let some(label)=name {if entry.repository!=name {continue;}}
+        let mut hit=list_len(terms)==0;
+        for term in terms {if text_contains(text.ascii_lower(entry.fact),term) {hit=true;break;}}
+        if !hit {continue;}
+        let mut stale=false;
+        if let some(expires)=entry.expires_unix_seconds {stale=expires<=now;}
+        if let some(head)=entry.recorded_head {if let some(repo)=entry.repository {if mcp_memory_head(ws,entry.repository)!=entry.recorded_head {stale=true;}}}
+        if stale && !include {continue;}
+        push(rows,McpMemoryItem(entry,stale));
+        let flag=if stale {" [stale]"} else {""};
+        push(lines,text_join(["- ",entry.id,flag,": ",entry.fact],""));
+    }
+    if list_len(lines)==0 {push(lines,"No matching local project memory entries.");}
+    return mcp_success(text_join(lines,"\n"),json.value(McpMemoryResults(query,name,include,rows,file))?);
+}

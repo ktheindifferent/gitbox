@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std encoding;
+use std env;
+use std fs;
+use std io;
+use std json;
+use std text;
+
+json struct McpDaemonStatus(bool running, text socket, option<int> pid, text log);
+
+fn mcp_cache_base() -> path {
+    if let some(base)=env.path("XDG_CACHE_HOME") {return base;}
+    if let some(home)=env.path("HOME") {return fs.join(home,".cache");}
+    if let some(base)=env.path("TMPDIR") {return base;}
+    return path("/tmp");
+}
+fn mcp_runtime_file(path base,text key,text suffix) -> path {return fs.join(base,text_join([key,suffix],""));}
+
+fn mcp_daemon_pid(path file) -> option<int> {
+    match fs.read_bounded(file,1048576) {
+        ok(data) {
+            if let ok(value)=encoding.text(data) {
+                if let some(pid)=text.parse_u64(text.trim(value)) {if pid<=4294967295 {return some(pid);}}
+            }
+        }
+        err(reason) {}
+    }
+    return none();
+}
+
+fn mcp_daemon_status(path socket, path pid_file, path log_file, bool as_json) -> result<int> {
+    let mut running=false;
+    if let ok(connected)=io.local_connect(socket,2000) {if let some(stream)=connected {running=true;}}
+    let pid=mcp_daemon_pid(pid_file);
+    let status=McpDaemonStatus(running,fs.display(socket),pid,fs.display(log_file));
+    if as_json {
+        print(text_join(["{", text_join(["  \"running\": ", json.encode_record(status.running)?, ","],""),
+            text_join(["  \"socket\": ", json.encode_record(status.socket)?, ","],""),
+            text_join(["  \"pid\": ", json.encode_record(pid)?, ","],""),
+            text_join(["  \"log\": ", json.encode_record(status.log)?],""), "}"],"\n"));
+    }
+    else {
+        let mut id="unknown"; if let some(value)=pid {id=int_text(value);}
+        print(text_join(["Gitbox MCP daemon: ",if running {"running"} else {"stopped"},"\nPID: ",id,"\nSocket: ",status.socket,"\nLog: ",status.log],""));
+    }
+    return ok(0);
+}
+
+fn mcp_shutdown(io.LocalStream stream,path socket) -> result<int> {
+    let message=io.local_exchange_line(stream,"{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"gitbox/daemonShutdown\"}")?;
+    let response=json.parse(message)?;
+    let mut stopped=false;
+    if let some(value)=json.get(response,"result") {
+        if let some(stopping)=json.get(value,"stopping") {if let some(flag)=json.bool(stopping) {stopped=flag;}}
+    }
+    if !stopped {return err(text_join(["daemon rejected stop request:",json.encode(response)]," "));}
+    let mut n=0;
+    while n<50 {
+        if !fs.exists(socket)? {print("Gitbox MCP daemon stopped.");return ok(0);}
+        sleep(100); n=n+1;
+    }
+    return err(text_join(["daemon acknowledged stop but",fs.display(socket),"still exists"]," "));
+}
+
+fn mcp_daemon_stop(path socket) -> result<int> {
+    match io.local_connect(socket,2000) {
+        ok(connected) {
+            if let some(stream)=connected {return mcp_shutdown(stream,socket);}
+            return err(text_join(["Gitbox MCP daemon is not running at",fs.display(socket)]," "));
+        }
+        err(reason) {return err(text_join(["failed to connect to Gitbox daemon: ",reason],""));}
+    }
+}
+
+fn mcp_show_logs(path file,int lines,bool follow) -> result<int> {
+    if !fs.exists(file)? {return err(text_join(["daemon log does not exist yet at ",fs.display(file),"; launch the bridge or daemon first"],""));}
+    let reader=io.open_text_file(file)?;
+    for line in io.tail_lines(reader,lines)? {print(line);}
+    while follow {
+        let suffix=io.read_remaining(reader)?;
+        if suffix!="" {let sent=io.write_text(suffix)?;}
+        sleep(500);
+    }
+    return ok(0);
+}
+
+fn mcp_socket_paths(path canonical) -> result<McpSocketPaths> {
+    let key=encoding.sha1(encoding.bytes(text_join(["gitbox-mcp-target-v1",encoding.text(hex"00")?,fs.display(canonical)],"")));
+    let base=fs.join(mcp_cache_base(),"gitbox/mcp/runtime");
+    return ok(McpSocketPaths(mcp_runtime_file(base,key,".sock"),mcp_runtime_file(base,key,".pid"),mcp_runtime_file(base,key,".log")));
+}
+
+fn mcp_daemon_control(path target,McpCliOptions options) -> result<int> {
+    let workspace=mcp_workspace_open(target)?;
+    let files=mcp_socket_paths(workspace.target)?;
+    if options.command=="logs" {return mcp_show_logs(files.log,options.lines,options.follow);}
+    if options.command=="daemon-stop" {return mcp_daemon_stop(files.socket);}
+    return mcp_daemon_status(files.socket,files.pid,files.log,options.json_output);
+}

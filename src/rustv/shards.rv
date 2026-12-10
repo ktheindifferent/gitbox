@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use sdk gitbox_storage;
+use std fs;
+
+struct ShardState(option<gitbox_storage.Index> index, int shards_written, int rows_superseded, int parts_rewritten);
+
+fn packed_export(ShardState state, text fingerprint) -> result<bool> {
+    match state.index {
+        some(index) {return gitbox_storage.contains(index,fingerprint);}
+        none() {return ok(false);}
+    }
+}
+fn verified_part(ShardState state, text fingerprint) -> result<option<path>> {
+    match state.index {
+        some(index) {return gitbox_storage.packed_path(index,fingerprint);}
+        none() {return ok(none());}
+    }
+}
+fn report_shard(Forge forge, text status, path output, text message) -> result<int> {
+    let file=fs.display(output);
+    if forge.output_json {return sync_event(forge,"parquet_shard","",status,file,message);}
+    if status=="failed" {
+        stderr(text_join(["fail parquet shard ",forge.source_name," -> ",file,": ",message],""));
+    } else {
+        print(text_join(["parquet shard ",status," ",forge.source_name," -> ",file," (",message,")"],""));
+    }
+    return ok(0);
+}
+fn reload_shards(ShardState previous, SyncOptions options) -> result<ShardState> {
+    let mut state=previous;
+    if options.shard && !options.dry_run {
+        let root=fs.checked_join(options.root,".gitbox/parquet")?;
+        state.index=some(await_rust(gitbox_storage.index(root))?);
+    }
+    return ok(state);
+}
+fn prepare_shards(Forge forge, SyncOptions options, list<text> excluded) -> result<ShardState> {
+    let mut state=ShardState(none(),0,0,0);
+    if !options.parquet || options.dry_run {return ok(state);}
+    let root=fs.checked_join(options.root,".gitbox/parquet")?;
+    if options.shard {
+        let parts=fs.checked_join(options.root,".gitbox/parquet-shards")?;
+        let checking=report_shard(forge,"verifying",parts,"checking existing immutable shard checksums")?;
+        match await_rust(gitbox_storage.index(root)) {
+            ok(index) {
+                let count=gitbox_storage.index_len(index);
+                let checked=report_shard(forge,"verified",parts,text_join([int_text(count),"packed repository exports verified"]," "))?;
+                state.index=some(index);
+            }
+            err(reason) {return err(text_join(["cannot verify Parquet shards for ",forge.source_name,": ",reason],""));}
+        }
+    }
+    for name in excluded {
+        let output=export_file(options.root,name,"parquet")?;
+        let exists=fs.exists(output)?;
+        if !exists && !options.shard {continue;}
+        let stats=await_rust(gitbox_storage.exclude(root,output,forge.base,forge.provider,forge.source_name,name,options.shard))?;
+        state.shards_written=state.shards_written+stats.shards;
+        state.rows_superseded=state.rows_superseded+stats.superseded;
+        state.parts_rewritten=state.parts_rewritten+stats.rewritten;
+        if forge.output_json && (exists || stats.superseded>0) {
+            let event=sync_event(forge,"parquet",name,"excluded",fs.display(output),"excluded by repository selection policy")?;
+        }
+    }
+    if state.rows_superseded>0 {return reload_shards(state,options);}
+    return ok(state);
+}
+fn finish_shards(Forge forge, SyncOptions options, SyncSummary previous) -> result<SyncSummary> {
+    let mut summary=previous;
+    let root=fs.checked_join(options.root,".gitbox/parquet")?;
+    let output=fs.checked_join(options.root,".gitbox/parquet-shards")?;
+    if options.dry_run {
+        let event=report_shard(forge,"would_write",output,"approximately 512 MiB per immutable part")?;
+        return ok(summary);
+    }
+    match pack_shards(forge,root,output,summary) {
+        ok(updated) {return ok(updated);}
+        err(reason) {
+            let event=report_shard(forge,"failed",output,reason)?;
+            summary.parquet_shard_failed+=1;
+            summary.failed+=1;
+            return ok(summary);
+        }
+    }
+}
+fn pack_shards(Forge forge, path root, path output, SyncSummary previous) -> result<SyncSummary> {
+    let mut summary=previous;
+    if !await_rust(gitbox_storage.has_inputs(root))? {
+        let event=report_shard(forge,"unchanged",output,"no loose per-repository Parquet files to combine")?;
+        return ok(summary);
+    }
+    let start=report_shard(forge,"writing",output,"combining loose records into approximately 512 MiB parts")?;
+    let stats=await_rust(gitbox_storage.pack(root,536870912,true))?;
+    summary.parquet_shards_written+=stats.shards;
+    summary.parquet_rows_sharded+=stats.rows;
+    summary.parquet_rows_superseded+=stats.superseded;
+    summary.parquet_parts_rewritten+=stats.rewritten;
+    summary.parquet_inputs_removed+=stats.removed;
+    let message=text_join([int_text(stats.shards)," parts, ",int_text(stats.rows)," rows, ",int_text(stats.bytes),
+        " bytes; ",int_text(stats.superseded)," old rows superseded, ",int_text(stats.rewritten),
+        " parts rewritten, ",int_text(stats.removed)," loose inputs removed"],"");
+    let event=report_shard(forge,"written",output,message)?;
+    return ok(summary);
+}
+
+struct Publication(text status, text message, path output, int shards, int superseded, int rewritten);
+
+fn receipt_path(path root,text name) -> result<path> {
+    return fs.checked_join(root,text_join([".gitbox/parquet-filtered/",name,".json"],""));
+}
+fn retain_dataset(Forge forge, ListedRepo row, path root) -> result<bool> {
+    let file=receipt_path(root,row.full_name)?;
+    let cleared=await_rust(gitbox_storage.clear_receipt(file,forge.base,forge.provider,row.source,row.full_name))?;
+    return ok(true);
+}
+fn exclude_dataset(Forge forge, ListedRepo row, SyncOptions options, path output, gitbox_storage.Receipt receipt) -> result<Publication> {
+    let root=fs.checked_join(options.root,".gitbox/parquet")?;
+    let file=receipt_path(options.root,row.full_name)?;
+    match fs.parent(file) {some(parent) {let made=fs.create_dirs(parent)?;} none() {return err("invalid receipt path");}}
+    let stats=await_rust(gitbox_storage.exclude(root,output,forge.base,forge.provider,row.source,row.full_name,options.shard))?;
+    let written=await_rust(gitbox_storage.store_receipt(file,receipt))?;
+    let message=await_rust(gitbox_storage.filtered_message(receipt));
+    return ok(Publication("filtered",message,file,stats.shards,stats.superseded,stats.rewritten));
+}

@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Git status, repository maps, and collection policy from ff387de src/mcp.rs.
+use std fs;
+use std git;
+use std json;
+use std text;
+
+json struct McpGitSnapshot(text repository,text branch,bool clean,list<text> changes,int omitted_paths,bool truncated);
+json struct McpGitStatuses(option<text> repository,list<McpGitSnapshot> repositories);
+json struct McpArea(text name,int files);
+json struct McpMapData(text repository,text path,int readable_files,list<McpArea> top_level,list<McpArea> file_types,list<text> key_files,McpGitSnapshot git);
+struct McpOverview(text rendered,McpMapData data);
+
+fn mcp_git_field(McpWorkspace ws,text raw,int limit) -> text {
+    let bounded=text.truncate_utf8(raw,limit);
+    if let some(security)=json.get(ws.config,"security") {
+        if let some(flag)=json.get(security,"redact_secrets") {
+            if let some(enabled)=json.bool(flag) {if !enabled {return bounded;}}
+        }
+    }
+    return mcp_sanitize(bounded).content;
+}
+fn mcp_git_status_snapshot(McpWorkspace ws,McpRepository repo) -> result<McpGitSnapshot> {
+    if repo.artifact {return ok(McpGitSnapshot(repo.name,"local artifact source",true,list<text>(),0,false));}
+    if let none()=mcp_git_metadata(repo.root)? {return err(text_join([repo.name," no longer has valid Git metadata"],""));}
+    let report=git.status_report(repo.root,49152)?;
+    let mut rows=list<text>();
+    let mut omitted=0;
+    let mut truncated=report.truncated;
+    for record in report.changes {
+        if let none()=record.path {omitted+=1;continue;}
+        let location=option_unwrap_or(record.path,"");
+        if !mcp_path_allowed(ws,location) {omitted+=1;continue;}
+        if text_contains(record.code,"R") || text_contains(record.code,"C") {
+            if let none()=record.previous {omitted+=1;continue;}
+        }
+        if let some(previous)=record.previous {if !mcp_path_allowed(ws,previous) {omitted+=1;continue;}}
+        if list_len(rows)==200 {truncated=true;continue;}
+        let dest=mcp_git_field(ws,location,1000);
+        let label=if let some(old)=record.previous {text_join([mcp_git_field(ws,old,1000)," -> ",dest],"")} else {dest};
+        push(rows,text_join([record.code,label]," "));
+    }
+    return ok(McpGitSnapshot(repo.name,mcp_git_field(ws,report.branch,1000),list_len(rows)==0,rows,omitted,truncated));
+}
+fn mcp_git_status_text(McpGitSnapshot status) -> text {
+    let prefix=text_join([status.repository,": ",status.branch," — "],"");
+    let hidden=text_join([int_text(status.omitted_paths)," path(s) omitted by collection/security policy"],"");
+    if status.clean {
+        if status.omitted_paths==0 {return text_join([prefix,"clean"],"");}
+        return text_join([prefix,"clean within collection scope (",hidden,")"],"");
+    }
+    let mut lines=[text_join([prefix,int_text(list_len(status.changes))," changed paths",if status.truncated {"+ (truncated)"} else {""}],"")];
+    for change in status.changes {if list_len(lines)==41 {break;} push(lines,text_join(["  ",change],""));}
+    if list_len(status.changes)>40 {push(lines,text_join(["  … ",int_text(list_len(status.changes)-40)," more"],""));}
+    if status.omitted_paths>0 {push(lines,text_join(["  [",hidden,"]"],""));}
+    return text_join(lines,"\n");
+}
+fn mcp_git_status(McpWorkspace ws,json.Value arguments) -> result<json.Value> {
+    mcp_argument_keys(arguments,["repository"])?;
+    let filter=mcp_optional_text(arguments,"repository")?;
+    let mut selected=ws.repositories;
+    if let some(name)=filter {selected=[mcp_repo(ws,name)?];}
+    let mut snapshots=list<McpGitSnapshot>();
+    let mut labels=list<text>();
+    for repo in selected {
+        let snapshot=mcp_git_status_snapshot(ws,repo)?;
+        push(snapshots,snapshot);
+        push(labels,mcp_git_status_text(snapshot));
+    }
+    return mcp_success(text_join(labels,"\n\n"),json.value(McpGitStatuses(filter,snapshots))?);
+}
+
+fn mcp_key_file(text relative) -> bool {
+    let name=text.ascii_lower(text.last_segment(relative,"/"));
+    for prefix in ["readme","changelog","contributing","license"] {if text.starts_with(name,prefix) {return true;}}
+    return cli_one_of(name,["agents.md","cargo.toml","go.mod","package.json","pyproject.toml","requirements.txt","pom.xml","build.gradle","build.gradle.kts","composer.json","gemfile","makefile","cmakelists.txt","dockerfile","docker-compose.yml","docker-compose.yaml","flake.nix"]);
+}
+fn mcp_file_group(text relative) -> text {
+    let ext=fs.extension(path(relative));
+    if let none()=ext {return "No extension";}
+    let suffix=text.ascii_lower(fs.display(option_unwrap_or(ext,path(""))));
+    let mut language="";
+    if suffix=="rs" {language="Rust";}
+    else if suffix=="py" {language="Python";}
+    else if cli_one_of(suffix,["js","jsx"]) {language="JavaScript";}
+    else if cli_one_of(suffix,["ts","tsx"]) {language="TypeScript";}
+    else if suffix=="go" {language="Go";}
+    else if suffix=="java" {language="Java";}
+    else if cli_one_of(suffix,["kt","kts"]) {language="Kotlin";}
+    else if suffix=="cs" {language="C#";}
+    else if cli_one_of(suffix,["c","h"]) {language="C";}
+    else if cli_one_of(suffix,["cc","cpp","cxx","hpp"]) {language="C++";}
+    else if suffix=="rb" {language="Ruby";}
+    else if suffix=="php" {language="PHP";}
+    else if suffix=="swift" {language="Swift";}
+    else if cli_one_of(suffix,["sh","bash","zsh"]) {language="Shell";}
+    else if cli_one_of(suffix,["md","mdx"]) {language="Markdown";}
+    else if suffix=="toml" {language="TOML";}
+    else if cli_one_of(suffix,["yaml","yml"]) {language="YAML";}
+    else if suffix=="json" {language="JSON";}
+    else if suffix=="xml" {language="XML";}
+    else if suffix=="sql" {language="SQL";}
+    else if cli_one_of(suffix,["html","htm"]) {language="HTML";}
+    else if cli_one_of(suffix,["css","scss","sass"]) {language="CSS";}
+    if language=="" {return text_join([".",suffix],"");}
+    return text_join([language," (.",suffix,")"],"");
+}
+fn mcp_area_order(McpArea entry) -> int {return 18446744073709551615-entry.files;}
+fn mcp_area_list(map<text,int> counts,int limit) -> list<McpArea> {
+    let mut items=list<McpArea>();
+    for key in map_keys(counts) {push(items,McpArea(key,option_unwrap_or(map_get(counts,key),0)));}
+    let ordered=sorted_by(items,mcp_area_order);
+    let mut limited=list<McpArea>();
+    for item in ordered {if list_len(limited)==limit {break;} push(limited,item);}
+    return limited;
+}
+fn mcp_git_overview(McpWorkspace ws,McpRepository repo) -> result<McpOverview> {
+    let files=mcp_visible_files(ws,repo)?;
+    let mut top=map<text,int>();
+    let mut types=map<text,int>();
+    let mut keys=list<text>();
+    for file in files {
+        let area=if let ok(pair)=text.split_once(file,"/") {text_join([pair[0],"/"],"")} else {"[root files]"};
+        let label=mcp_file_group(file);
+        put(top,area,option_unwrap_or(map_get(top,area),0)+1);
+        put(types,label,option_unwrap_or(map_get(types,label),0)+1);
+        if list_len(keys)<60 && mcp_key_file(file) {push(keys,file);}
+    }
+    let areas=mcp_area_list(top,30);
+    let kinds=mcp_area_list(types,20);
+    let status=mcp_git_status_snapshot(ws,repo)?;
+    let mut lines=[text_join(["# ",repo.name],""),"",text_join(["Configured path: `",repo.relative_root,"`"],""),text_join(["Readable files: ",int_text(list_len(files))],""),"",mcp_git_status_text(status),"","## Top-level areas"];
+    if list_len(areas)==0 {push(lines,"- none");}
+    for item in areas {push(lines,text_join(["- `",item.name,"`: ",int_text(item.files)," files"],""));}
+    push(lines,"");push(lines,"## Dominant file types");
+    if list_len(kinds)==0 {push(lines,"- none");}
+    for item in kinds {push(lines,text_join(["- ",item.name,": ",int_text(item.files)],""));}
+    push(lines,"");push(lines,"## Key project files");
+    if list_len(keys)==0 {push(lines,"- none detected");}
+    for file in keys {push(lines,text_join(["- `",file,"`"],""));}
+    return ok(McpOverview(text_join(lines,"\n"),McpMapData(repo.name,repo.relative_root,list_len(files),areas,kinds,keys,status)));
+}
+fn mcp_repository_map(McpWorkspace ws,json.Value arguments) -> result<json.Value> {
+    mcp_argument_keys(arguments,["repository"])?;
+    let overview=mcp_git_overview(ws,mcp_repo(ws,mcp_required_text(arguments,"repository")?)?)?;
+    return mcp_success(overview.rendered,json.value(overview.data)?);
+}
+
+json struct McpHistoryEntry(text hash,text date,text author,text subject);
+json struct McpHistory(text repository,text revision,option<text> path,option<text> query,int omitted_paths,bool truncated,list<McpHistoryEntry> commits);
+
+fn mcp_git_failure(text name,text reason) -> text {
+    if reason=="git command timed out after 20000 milliseconds" {return text_join([reason," in ",name],"");}
+    return text_join(["git command failed in ",name,": ",reason],"");
+}
+fn mcp_git_history(McpWorkspace ws,json.Value arguments) -> result<json.Value> {
+    mcp_argument_keys(arguments,["repository","revision","path","query","limit"])?;
+    let name=mcp_required_text(arguments,"repository")?;
+    let repo=mcp_repo(ws,name)?;
+    let revision=option_unwrap_or(mcp_optional_text(arguments,"revision")?,"HEAD");
+    mcp_validate_revision(revision,"revision")?;
+    let file=mcp_optional_text(arguments,"path")?;
+    if let some(relative)=file {
+        mcp_relative_path(relative)?;
+        if !mcp_path_allowed(ws,relative) {return err("refusing Git history access for a sensitive or collection-excluded path");}
+    }
+    let query=mcp_optional_text(arguments,"query")?;
+    if let some(raw)=query {
+        if text.byte_len(raw)>1024 {return err("query is too long; maximum is 1024 bytes");}
+        if text.has_control(raw) {return err("query cannot contain control characters");}
+    }
+    let limit=option_unwrap_or(mcp_optional_int(arguments,"limit")?,20);
+    if limit==0 || limit>50 {return err("limit must be between 1 and 50");}
+    mcp_check_git(repo)?;
+    let filtered=mcp_history_paths(ws,repo,revision,file)?;
+    let mut truncated=filtered.truncated;
+    let mut commits=list<McpHistoryEntry>();
+    let mut summaries=list<text>();
+    let selected=filtered.paths;
+    if list_len(selected)>0 {
+        match git.history_commits(sdk_path(),repo.root,revision,selected,query,limit) {
+            err(reason) {return err(mcp_git_failure(name,reason));}
+            ok(history) {
+                truncated=truncated || history.truncated;
+                for commit in history.entries {
+                    let author=mcp_git_field(ws,commit.author,500);
+                    let subject=mcp_git_field(ws,commit.subject,2000);
+                    push(commits,McpHistoryEntry(commit.hash,commit.date,author,subject));
+                    push(summaries,text_join([text.truncate_utf8(commit.hash,12)," ",commit.date," ",author," — ",subject," (",name,")"],""));
+                }
+            }
+        }
+    }
+    let message=if list_len(commits)==0 {text_join(["No commits matched in ",name," at ",revision,"."],"")} else {text_join(summaries,"\n")};
+    return mcp_success(message,json.value(McpHistory(name,revision,file,query,filtered.omitted,truncated,commits))?);
+}
+
+struct McpAllowedPaths(list<text> paths,int omitted,bool truncated);
+fn mcp_validate_revision(text value,text key) -> result<unit> {
+    if text.byte_len(value)>256 || text.starts_with(value,"-") || text.has_control(value) {
+        return err(text_join([key,"must be a revision of at most 256 bytes and cannot start with a hyphen or contain control characters"]," "));
+    }
+    return ok(());
+}
+fn mcp_check_git(McpRepository repo) -> result<unit> {
+    if repo.artifact {return err(text_join([repo.name," is a local artifact source, not a Git repository"],""));}
+    if let none()=mcp_git_metadata(repo.root)? {return err(text_join([repo.name," no longer has valid Git metadata"],""));}
+    return ok(());
+}
+fn mcp_filter_git_paths(McpWorkspace ws,git.HistoryPaths listing) -> McpAllowedPaths {
+    let mut paths=map<text,bool>();
+    let mut omitted=0;
+    let mut total=0;
+    let mut truncated=listing.truncated;
+    for raw in listing.names {
+        if let none()=raw {omitted+=1;continue;}
+        let name=option_unwrap_or(raw,"");
+        if !mcp_path_allowed(ws,name) {omitted+=1;continue;}
+        if let some(found)=map_get(paths,name) {continue;}
+        let count=text.byte_len(git.literal_file_pattern(name))+1;
+        if count+total>65536 {omitted+=1;truncated=true;continue;}
+        total+=count;
+        put(paths,name,true);
+    }
+    return McpAllowedPaths(map_keys(paths),omitted,truncated);
+}
+fn mcp_history_paths(McpWorkspace ws,McpRepository repo,text revision,option<text> file) -> result<McpAllowedPaths> {
+    match git.history_paths(sdk_path(),repo.root,revision,file) {
+        err(why) {return err(mcp_git_failure(repo.name,why));}
+        ok(listing) {return ok(mcp_filter_git_paths(ws,listing));}
+    }
+}
+fn mcp_git_sanitize(McpWorkspace ws,text content) -> result<McpSanitized> {
+    let security=mcp_member(ws.config,"security",json.parse("{}")?);
+    if mcp_flag(security,"redact_secrets",true)? {return ok(mcp_sanitize(content));}
+    return ok(McpSanitized(content,0));
+}
+fn mcp_file_scope(McpWorkspace ws,text file,text message) -> result<unit> {
+    mcp_relative_path(file)?;
+    if !mcp_path_allowed(ws,file) {return err(message);}
+    return ok(());
+}
+fn mcp_number_lines(text content) -> text {
+    if content=="" {return "";}
+    let mut lines=list<text>();
+    for line in text_split(content,"\n") {
+        let mut number=int_text(list_len(lines)+1);
+        while text.byte_len(number)<6 {number=text_join([" ",number],"");}
+        push(lines,text_join([number," | ",option_unwrap_or(text.strip_suffix(line,"\r"),line)],""));
+    }
+    return text_join(lines,"\n");
+}
+
+json struct McpShow(text repository,text revision,option<text> path,bool patch,bool truncated,int omitted_paths,int redactions,text content);
+fn mcp_git_show(McpWorkspace ws,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,["repository","revision","path","patch"])?;
+    let name=mcp_required_text(args,"repository")?;
+    let repo=mcp_repo(ws,name)?;
+    let revision=option_unwrap_or(mcp_optional_text(args,"revision")?,"HEAD");
+    mcp_validate_revision(revision,"revision")?;
+    let file=mcp_optional_text(args,"path")?;
+    let mut patch=false;
+    if let some(relative)=file {
+        mcp_file_scope(ws,relative,"refusing historical access for a sensitive or collection-excluded path")?;
+        patch=true;
+    }
+    if let some(raw)=json.get(args,"patch") {
+        if !json.is_null(raw) {
+            if let none()=json.bool(raw) {return err("patch must be a boolean");}
+            patch=option_unwrap_or(json.bool(raw),false);
+        }
+    }
+    mcp_check_git(repo)?;
+    let mut selection=McpAllowedPaths(list<text>(),0,false);
+    if let none()=file {
+        if patch {
+            match git.changed_paths(sdk_path(),repo.root,revision) {
+                err(why) {return err(mcp_git_failure(name,why));}
+                ok(listing) {selection=mcp_filter_git_paths(ws,listing);}
+            }
+        }
+    }
+    let output=if let some(relative)=file {git.show_file(sdk_path(),repo.root,revision,relative)} else {git.show_commit(sdk_path(),repo.root,revision,selection.paths)};
+    match output {
+        err(why) {return err(mcp_git_failure(name,why));}
+        ok(data) {
+            let safe=mcp_git_sanitize(ws,data.content)?;
+            let truncated=data.truncated || selection.truncated;
+            let suffix=if truncated {" (truncated)"} else {""};
+            let label=if let some(relative)=file {
+                text_join(["Historical file ",name,"/",relative," at ",revision,suffix,"\n",mcp_number_lines(safe.content)],"")
+            } else {text_join(["Commit ",revision," in ",name,suffix,"\n",safe.content],"")};
+            return mcp_success(label,json.value(McpShow(name,revision,file,patch,truncated,selection.omitted,safe.count,safe.content))?);
+        }
+    }
+}
+json struct McpBlame(text repository,text path,text revision,int start_line,int end_line,bool truncated,int redactions,text blame);
+fn mcp_git_blame(McpWorkspace ws,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,["repository","path","revision","start_line","end_line"])?;
+    let name=mcp_required_text(args,"repository")?;
+    let repo=mcp_repo(ws,name)?;
+    let file=mcp_required_text(args,"path")?;
+    mcp_file_scope(ws,file,"refusing blame access for a sensitive or collection-excluded path")?;
+    let revision=option_unwrap_or(mcp_optional_text(args,"revision")?,"HEAD");
+    mcp_validate_revision(revision,"revision")?;
+    let start=option_unwrap_or(mcp_optional_int(args,"start_line")?,1);
+    let default_end=if start>18446744073709551416 {18446744073709551615} else {start+199};
+    let end=option_unwrap_or(mcp_optional_int(args,"end_line")?,default_end);
+    if start==0 || end<start || end-start>=400 {return err("git_blame requires a valid range of at most 400 lines");}
+    mcp_check_git(repo)?;
+    match git.blame_file(sdk_path(),repo.root,revision,file,start,end) {
+        err(why) {return err(mcp_git_failure(name,why));}
+        ok(data) {
+            let safe=mcp_git_sanitize(ws,data.content)?;
+            let label=text_join(["Blame for ",name,"/",file,":",int_text(start),"-",int_text(end)," at ",revision,if data.truncated {" (truncated)"} else {""},"\n",safe.content],"");
+            return mcp_success(label,json.value(McpBlame(name,file,revision,start,end,data.truncated,safe.count,safe.content))?);
+        }
+    }
+}
+
+json struct McpHistorySearch(text repository,text query,text revision,option<text> path,bool truncated,int omitted_paths,int redactions,list<McpHistoryEntry> commits);
+fn mcp_search_history(McpWorkspace ws,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,["repository","query","revision","path","limit"])?;
+    let name=mcp_required_text(args,"repository")?;
+    let repo=mcp_repo(ws,name)?;
+    let query=mcp_required_text(args,"query")?;
+    if text.byte_len(query)>1024 {return err("query is too long; maximum is 1024 bytes");}
+    if text.has_control(query) {return err("query cannot contain control characters");}
+    let revision=option_unwrap_or(mcp_optional_text(args,"revision")?,"--all");
+    if revision!="--all" {mcp_validate_revision(revision,"revision")?;}
+    let file=mcp_optional_text(args,"path")?;
+    if let some(relative)=file {mcp_file_scope(ws,relative,"refusing history search for a sensitive or collection-excluded path")?;}
+    let limit=option_unwrap_or(mcp_optional_int(args,"limit")?,20);
+    if limit==0 || limit>50 {return err("limit must be between 1 and 50");}
+    mcp_check_git(repo)?;
+    let selection=mcp_history_paths(ws,repo,revision,file)?;
+    let mut truncated=selection.truncated;
+    let mut body="";
+    if list_len(selection.paths)>0 {
+        match git.pickaxe(sdk_path(),repo.root,revision,query,limit,selection.paths) {
+            err(why) {return err(mcp_git_failure(name,why));}
+            ok(data) {body=data.content;truncated=truncated || data.truncated;}
+        }
+    }
+    let safe=mcp_git_sanitize(ws,body)?;
+    let mut commits=list<McpHistoryEntry>();
+    for line in text_split(safe.content,"\n") {
+        if let ok(a)=text.split_once(line,"\t") {
+            if let ok(b)=text.split_once(a[1],"\t") {
+                if let ok(c)=text.split_once(b[1],"\t") {push(commits,McpHistoryEntry(a[0],b[0],c[0],c[1]));}
+            }
+        }
+    }
+    let quoted=text.debug_literal(query);
+    let label=if list_len(commits)==0 {text_join(["No local history in ",name," changed string ",quoted,"."],"")} else {text_join(["Local commits in ",name," that changed ",quoted,":\n",safe.content],"")};
+    return mcp_success(label,json.value(McpHistorySearch(name,query,revision,file,truncated,selection.omitted,safe.count,commits))?);
+}
+
+json struct McpDiff(text repository,text scope,option<text> base,option<text> head,option<text> path,int context_lines,bool truncated,int redacted_sensitive_files,int omitted_policy_paths,int redactions,text diff);
+struct McpDiffOutput(text patch,int omitted,bool truncated,list<text> paths);
+fn mcp_diff_header_sensitive(text line) -> bool {
+    let lower=text.ascii_lower(line);
+    for marker in ["/.env","/.netrc","/.npmrc","/id_rsa","/id_ed25519","/credentials.json","/secrets.json",".key",".pem",".p12",".pfx",".keystore"] {
+        if text_contains(lower,marker) {return true;}
+    }
+    return false;
+}
+fn mcp_repository_diff(McpWorkspace ws,McpRepository repo,text scope,option<text> base,option<text> head,option<text> file,int context) -> result<McpDiffOutput> {
+    mcp_check_git(repo)?;
+    let mut selection=McpAllowedPaths(list<text>(),0,false);
+    match git.diff_paths(sdk_path(),repo.root,scope,base,head,file) {
+        err(why) {return err(mcp_git_failure(repo.name,why));}
+        ok(listing) {selection=mcp_filter_git_paths(ws,listing);}
+    }
+    if list_len(selection.paths)==0 {return ok(McpDiffOutput("",selection.omitted,selection.truncated,selection.paths));}
+    match git.diff_patch(sdk_path(),repo.root,scope,base,head,context,selection.paths) {
+        err(why) {return err(mcp_git_failure(repo.name,why));}
+        ok(data) {
+            let mut lines=list<text>();
+            let mut skipping=false;
+            let mut omitted=selection.omitted;
+            for line in text_split(data.content,"\n") {
+                if text.starts_with(line,"diff --git ") {
+                    skipping=mcp_diff_header_sensitive(line);
+                    if skipping {omitted+=1;}
+                }
+                if !skipping {push(lines,line);}
+            }
+            return ok(McpDiffOutput(text.trim_end(text_join(lines,"\n")),omitted,selection.truncated || data.truncated,selection.paths));
+        }
+    }
+}
+fn mcp_git_diff(McpWorkspace ws,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,["repository","scope","base","head","path","context_lines"])?;
+    let name=mcp_required_text(args,"repository")?;
+    let repo=mcp_repo(ws,name)?;
+    let scope=option_unwrap_or(mcp_optional_text(args,"scope")?,"working");
+    if !cli_one_of(scope,["working","staged","commit"]) {return err("scope must be one of: working, staged, commit");}
+    let base=mcp_optional_text(args,"base")?;
+    let head=mcp_optional_text(args,"head")?;
+    if scope=="commit" {if let none()=base {return err("base is required when scope is commit");}}
+    if scope!="commit" {
+        if let some(value)=base {return err("base and head are only valid when scope is commit");}
+        if let some(value)=head {return err("base and head are only valid when scope is commit");}
+    }
+    if let some(value)=base {mcp_validate_revision(value,"base")?;}
+    if let some(value)=head {mcp_validate_revision(value,"head")?;}
+    let file=mcp_optional_text(args,"path")?;
+    if let some(relative)=file {mcp_file_scope(ws,relative,"refusing Git diff access for a sensitive or collection-excluded path")?;}
+    let context=option_unwrap_or(mcp_optional_int(args,"context_lines")?,3);
+    if context>20 {return err("context_lines must be between 0 and 20");}
+    let diff=mcp_repository_diff(ws,repo,scope,base,head,file,context)?;
+    let safe=mcp_git_sanitize(ws,diff.patch)?;
+    let mut description="unstaged working-tree changes";
+    if scope=="staged" {description="staged changes";}
+    if scope=="commit" {description=text_join(["changes from ",option_unwrap_or(base,"")," to ",option_unwrap_or(head,"HEAD")],"");}
+    let prefix=text_join(["Git diff for ",name,": ",description],"");
+    let mut message=prefix;
+    if safe.content=="" && diff.omitted>0 {
+        message=text_join([prefix,". All changed paths were excluded by collection/security policy; omitted ",int_text(diff.omitted)," file sections",if diff.truncated {" and the bounded Git output was truncated"} else {""},"."],"");
+    } else if safe.content=="" {
+        let suffix=if let some(relative)=file {text_join([" for ",relative],"")} else {""};
+        message=text_join(["No ",description," in ",name,suffix,"."],"");
+    } else {
+        let mut suffix=if diff.truncated {" (truncated)"} else {""};
+        if diff.omitted>0 {suffix=text_join([if diff.truncated {" (truncated; "} else {" ("},int_text(diff.omitted)," sensitive/excluded file sections omitted)"],"");}
+        message=text_join([prefix,suffix,"\n",safe.content],"");
+    }
+    return mcp_success(message,json.value(McpDiff(name,scope,base,head,file,context,diff.truncated,diff.omitted,diff.omitted,safe.count,safe.content))?);
+}

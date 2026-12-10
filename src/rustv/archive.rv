@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std json;
+use std git;
+use std archive;
+use std text;
+use std bytes;
+use std encoding;
+
+json struct ArchiveStats(text commit_id, int included_files, int excluded_files, int bytes);
+
+// The file creation call applies the process umask.
+fn export_file_mode() -> int { return 0o666; }
+
+fn drive_prefix(text part) -> bool {
+    let raw = encoding.bytes(part);
+    let c = byte_at(raw, 0);
+    return byte_at(raw, 1) == 58 && (c >= 65 && c <= 90 || c >= 97 && c <= 122);
+}
+fn valid_relative(text name) -> bool {
+    for part in text_split(name, "/") {
+        if !safe_path_component(part) || drive_prefix(part) { return false; }
+    }
+    return true;
+}
+fn safe_link(text name, text target) -> bool {
+    if target == "" || text.starts_with(target, "/") || text_contains(target, "\\") || drive_prefix(target) { return false; }
+    let raw = encoding.bytes(target);
+    let mut i = 0;
+    while i < bytes.len(raw) {
+        if byte_at(raw,i) == 0 { return false; }
+        i = i + 1;
+    }
+    let mut depth = list_len(text_split(name,"/")) - 1;
+    for part in text_split(target,"/") {
+        if part == ".." {
+            if depth == 0 { return false; }
+            depth = depth - 1;
+        } else if part != "" && part != "." { depth = depth + 1; }
+    }
+    return true;
+}
+fn archive_excludes(ArchivePolicy policy, text name) -> bool {
+    let parts = text_split(text.ascii_lower(name), "/");
+    let last = list_len(parts) - 1;
+    let mut i = 0;
+    while i < last {
+        if let some(found) = map_get(policy.dirs, parts[i]) { return true; }
+        i = i + 1;
+    }
+    let file = parts[last];
+    if let some(found) = map_get(policy.locks, file) { return true; }
+    if text.ends_with(file,".lock") || generated_filename(file) {return true;}
+    let words = text_split(file,".");
+    if list_len(words) > 1 {
+        if let some(found) = map_get(policy.extensions, words[list_len(words)-1]) { return true; }
+    }
+    return false;
+}
+fn write_archive(path source, path destination, text prefix, bool compress) -> result<ArchiveStats> {
+    if prefix != "" && !valid_relative(prefix) {return err("unsafe archive prefix");}
+    let repo = git.open(source)?;
+    let snapshot = git.head(repo)?;
+    let writer = archive.create_with_mode(destination,export_file_mode())?;
+    let policy = archive_policy();
+    let mut stats = ArchiveStats(snapshot.commit,0,0,0);
+    for entry in snapshot.entries {
+        if !valid_relative(entry.path) {return err(text_join(["unsafe Git path",entry.path],": "));}
+        let link = entry.mode == 40960;
+        if (!link && entry.mode != 33188 && entry.mode != 33261) || (compress && archive_excludes(policy, entry.path)) {
+            stats.excluded_files = stats.excluded_files + 1;
+            continue;
+        }
+        let data = git.blob(repo,entry.oid)?;
+        let count = bytes.len(data);
+        if compress && (count > 5242880 || !bytes.plain_utf8(data)) {
+            stats.excluded_files = stats.excluded_files + 1;
+            continue;
+        }
+        let member = if prefix == "" {entry.path} else {text_join([prefix,entry.path],"/")};
+        if link {
+            match encoding.text(data) {
+                ok(target) {
+                    if !safe_link(entry.path,target) {stats.excluded_files = stats.excluded_files + 1; continue;}
+                    let added = archive.link(writer,member,target)?;
+                }
+                err(reason) {stats.excluded_files = stats.excluded_files + 1; continue;}
+            }
+        } else {
+            let mode = if entry.mode == 33261 {493} else {420};
+            let added = archive.file(writer,member,data,mode)?;
+        }
+        stats.included_files = stats.included_files + 1;
+        stats.bytes = stats.bytes + count;
+    }
+    let finished = archive.finish(writer)?;
+    return ok(stats);
+}

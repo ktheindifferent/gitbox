@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std desktop;
+use std env;
+use std fs;
+use std json;
+use std text;
+
+json struct DesktopAction(text action,map<text,text> fields,map<text,bool> checks);
+json struct FolderChoices(text location,text parent,list<text> children);
+fn desktop_home() -> text {
+    if let some(home)=env.path("HOME") {return fs.display(home);}
+    return "";
+}
+fn desktop_checked(DesktopAction event,text key) -> bool {
+    if let some(value)=map_get(event.checks,key) {return value;}
+    return false;
+}
+fn desktop_args(DesktopAction event) -> result<list<path>> {
+    if event.action=="doctor" {
+        let mut check=[path("doctor")];
+        if desktop_checked(event,"lfs") {push(check,path("--lfs"));}
+        return ok(check);
+    }
+    if event.action=="list" {return ok([path("list"),path("--json")]);}
+    if event.action=="vault" {return ok([path("credential"),path("list")]);}
+    if event.action=="import" {return ok([path("credential"),path("import")]);}
+    if event.action=="remove" {return ok([path("service"),path("remove")]);}
+    let mut args=[path("sync")];
+    if event.action=="install" {args=[path("service"),path("install")];}
+    else if event.action!="sync" {return err("unknown desktop action");}
+    let mut folder=desktop_home();
+    if let some(value)=map_get(event.fields,"folder") {if value!="" {folder=value;}}
+    if folder=="" {return err("enter a sync folder");}
+    push(args,path(folder));
+    if event.action=="sync" {
+        push(args,path("--json"));
+        if desktop_checked(event,"dry") {push(args,path("--dry-run"));}
+    }
+    if desktop_checked(event,"lfs") {push(args,path("--lfs"));}
+    if desktop_checked(event,"prune") {push(args,path("--prune-local"));}
+    if let some(value)=map_get(event.fields,"backup") {
+        if value!="" {push(args,path("--backup-remote-template"));push(args,path(value));}
+    }
+    return ok(args);
+}
+fn desktop_directory(desktop.Session view,DesktopAction event) -> result<int> {
+    if let some(value)=map_get(event.fields,"path") {
+        let folder=fs.directory(path(value))?;
+        let data=json.encode_record(FolderChoices(folder.location,folder.parent,folder.children))?;
+        let shown=desktop.update(view,"directories","folder",data)?;
+        return ok(0);
+    }
+    return err("expected a folder path");
+}
+fn desktop_text(json.Value row,text name) -> text {
+    if let some(field)=json.get(row,name) {if let some(value)=json.text(field) {return value;}}
+    return "";
+}
+fn desktop_status(text status) -> text {
+    for entry in [["up_to_date","Up to date"],["fast_forwarding","Updating"],["pulled","Updated"],
+        ["fetching","Checking"],["cloning","Cloning"],["cloned","Cloned"],["skipped","Skipped"],
+        ["failed","Failed"],["lfs_pulling","Pulling LFS"],["lfs_pulled","LFS ready"],
+        ["would_clone","Would clone"],["would_sync","Would sync"],["would_backup","Would back up"],
+        ["backing_up","Backing up"],["backed_up","Backed up"]] {
+        if entry[0]==status {return entry[1];}
+    }
+    if status=="" {return "Unknown";}
+    return status;
+}
+fn desktop_output(desktop.Session view,text line) -> result<int> {
+    let logged=desktop.update(view,"line",line,"")?;
+    let mut raw=text.trim(line);
+    if let some(value)=text.strip_suffix(raw,",") {raw=value;}
+    if let ok(row)=json.parse(raw) {
+        if desktop_text(row,"event")=="summary" {
+            let mut pieces:list<text> =[];
+            for entry in [["cloned","Cloned"],["pulled","Updated"],["up_to_date","Up to date"],["skipped","Skipped"],["failed","Failed"]] {
+                let mut count=0;
+                if let some(number)=json.get(row,entry[0]) {if let some(n)=json.int(number) {count=n;}}
+                push(pieces,text_join([entry[1],int_text(count)]," "));
+            }
+            let shown=desktop.update(view,"summary",text_join(pieces,"   "),"")?;
+        }
+        let mut repo=desktop_text(row,"repo");
+        if repo=="" {repo=desktop_text(row,"full_name");}
+        if repo!="" {
+            let shown=desktop.update(view,"row",repo,desktop_status(desktop_text(row,"status")))?;
+            let mut detail=desktop_text(row,"message");
+            if detail=="" {detail=desktop_text(row,"path");}
+            if detail!="" {let updated=desktop.update(view,"row_detail",repo,detail)?;}
+        }
+    }
+    return ok(0);
+}

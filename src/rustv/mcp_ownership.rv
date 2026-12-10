@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std git;
+use std json;
+use std math;
+use std text;
+
+struct McpChurn(int commits,int additions,int deletions);
+struct McpNamedChurn(text label,McpChurn values);
+json struct McpOwner(text author,int commits,int additions,int deletions);
+json struct McpHotspot(text path,int commits,int additions,int deletions);
+json struct McpOwnership(text repository,text revision,option<text> path,int commit_limit,list<McpOwner> owners,list<McpHotspot> hotspots,int omitted_paths,bool truncated);
+json struct McpCompanion(text path,int cochange_commits,f64 ratio);
+json struct McpCochange(text repository,text revision,text path,int analyzed_commits,list<McpCompanion> companions);
+json struct McpSuggestedTest(text path,int score,list<text> reasons);
+json struct McpTestReport(text repository,list<text> changed_paths,option<text> base,text head,list<McpSuggestedTest> recommendations,bool executed,text limitations);
+
+fn mcp_bounded_arg(json.Value args,text key,int fallback,int max) -> result<int> {
+    let n=option_unwrap_or(mcp_optional_int(args,key)?,fallback);
+    if n==0 || n>max {return err(text_join([key," must be between 1 and ",int_text(max)],""));}
+    return ok(n);
+}
+fn mcp_churn_order(McpNamedChurn row) -> int {
+    let value=row.values;
+    return 18446744073709551615-(20*value.commits+value.additions+value.deletions);
+}
+fn mcp_sort_churn(map<text,McpChurn> values,int limit) -> list<McpNamedChurn> {
+    let mut rows=list<McpNamedChurn>();
+    for name in map_keys(values) {
+        if let some(item)=map_get(values,name) {push(rows,McpNamedChurn(name,item));}
+    }
+    let mut selected=list<McpNamedChurn>();
+    for row in sorted_by(rows,mcp_churn_order) {if list_len(selected)==limit {break;} push(selected,row);}
+    return selected;
+}
+fn mcp_repository_ownership(McpWorkspace ws,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,["repository","revision","path","commit_limit","limit"])?;
+    let name=mcp_required_text(args,"repository")?;
+    let repo=mcp_repo(ws,name)?;
+    let revision=option_unwrap_or(mcp_optional_text(args,"revision")?,"HEAD");
+    mcp_validate_revision(revision,"revision")?;
+    let file=mcp_optional_text(args,"path")?;
+    if let some(relative)=file {mcp_file_scope(ws,relative,"refusing ownership analysis for a sensitive or excluded path")?;}
+    let commit_limit=mcp_bounded_arg(args,"commit_limit",500,5000)?;
+    let limit=mcp_bounded_arg(args,"limit",20,100)?;
+    mcp_check_git(repo)?;
+    let selection=mcp_history_paths(ws,repo,revision,file)?;
+    let mut owners=list<McpOwner>();
+    let mut hotspots=list<McpHotspot>();
+    let mut truncated=selection.truncated;
+    if list_len(selection.paths)==0 {
+        let message=text_join(["No collection-visible ownership history was found in ",name," at ",revision,"."],"");
+        return mcp_success(message,json.value(McpOwnership(name,revision,file,commit_limit,owners,hotspots,selection.omitted,truncated))?);
+    }
+    let mut authors=map<text,McpChurn>();
+    let mut files=map<text,McpChurn>();
+    let empty=McpChurn(0,0,0);
+    let mut author=none();
+    match git.numstat_history(sdk_path(),repo.root,revision,selection.paths,commit_limit) {
+        err(reason) {return err(mcp_git_failure(name,reason));}
+        ok(output) {
+            truncated=truncated || output.truncated;
+            for record in output.names {
+                if let none()=record {continue;}
+                let raw=option_unwrap_or(record,"");
+                let line=option_unwrap_or(text.strip_prefix(raw,"\n"),raw);
+                if let ok(a)=text.split_once(line,"\t") {
+                    if let ok(b)=text.split_once(a[1],"\t") {
+                        if a[0]=="commit" {
+                            let writer=mcp_git_field(ws,text.trim(b[1]),500);
+                            let mut value=option_unwrap_or(map_get(authors,writer),empty);
+                            value.commits+=1;
+                            put(authors,writer,value);
+                            author=some(writer);
+                        } else {
+                            let relative=b[1];
+                            if !mcp_path_allowed(ws,relative) {continue;}
+                            let plus=option_unwrap_or(text.parse_u64(a[0]),0);
+                            let minus=option_unwrap_or(text.parse_u64(b[0]),0);
+                            if let some(writer)=author {
+                                let mut value=option_unwrap_or(map_get(authors,writer),empty);
+                                value.additions+=plus;
+                                value.deletions+=minus;
+                                put(authors,writer,value);
+                            }
+                            let label=mcp_git_field(ws,relative,1000);
+                            let mut value=option_unwrap_or(map_get(files,label),empty);
+                            value.commits+=1;value.additions+=plus;value.deletions+=minus;
+                            put(files,label,value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for row in mcp_sort_churn(authors,limit) {push(owners,McpOwner(row.label,row.values.commits,row.values.additions,row.values.deletions));}
+    for row in mcp_sort_churn(files,limit) {push(hotspots,McpHotspot(row.label,row.values.commits,row.values.additions,row.values.deletions));}
+    let message=text_join(["Ownership for ",name," at ",revision,": ",int_text(list_len(owners))," contributor(s), ",int_text(list_len(hotspots))," hotspot(s) in the bounded history window."],"");
+    return mcp_success(message,json.value(McpOwnership(name,revision,file,commit_limit,owners,hotspots,selection.omitted,truncated))?);
+}
+
+fn mcp_companion_order(McpCompanion row) -> int {return 18446744073709551615-row.cochange_commits;}
+fn mcp_cochange_analysis(McpWorkspace ws,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,["repository","revision","path","commit_limit","limit"])?;
+    let name=mcp_required_text(args,"repository")?;
+    let repo=mcp_repo(ws,name)?;
+    let file=mcp_required_text(args,"path")?;
+    mcp_file_scope(ws,file,"refusing co-change analysis for a sensitive or excluded path")?;
+    let revision=option_unwrap_or(mcp_optional_text(args,"revision")?,"HEAD");
+    mcp_validate_revision(revision,"revision")?;
+    let commit_limit=mcp_bounded_arg(args,"commit_limit",40,100)?;
+    let limit=mcp_bounded_arg(args,"limit",30,200)?;
+    mcp_check_git(repo)?;
+    let mut counts=map<text,int>();
+    let mut analyzed=0;
+    match git.path_commits(sdk_path(),repo.root,revision,file,commit_limit) {
+        err(reason) {return err(mcp_git_failure(name,reason));}
+        ok(history) {
+            for hash in text.lines(history.content) {
+                if analyzed==commit_limit {break;}
+                analyzed+=1;
+                match git.commit_files(sdk_path(),repo.root,hash) {
+                    err(reason) {return err(mcp_git_failure(name,reason));}
+                    ok(changes) {
+                        for relative in text.lines(changes.content) {
+                            if relative!=file && mcp_path_allowed(ws,relative) {put(counts,relative,option_unwrap_or(map_get(counts,relative),0)+1);}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut companions=list<McpCompanion>();
+    for path_name in map_keys(counts) {
+        let count=option_unwrap_or(map_get(counts,path_name),0);
+        push(companions,McpCompanion(path_name,count,math.real(count)/math.real(analyzed)));
+    }
+    let mut selected=list<McpCompanion>();
+    for row in sorted_by(companions,mcp_companion_order) {if list_len(selected)==limit {break;} push(selected,row);}
+    let message=text_join(["Analyzed ",int_text(analyzed)," commits touching ",name,"/",file,"; found ",int_text(list_len(selected))," recurring companion paths."],"");
+    return mcp_success(message,json.value(McpCochange(name,revision,file,analyzed,selected))?);
+}
+
+fn mcp_optional_labels(json.Value args,text key,int maximum) -> result<list<text>> {
+    let mut labels=list<text>();
+    if let some(value)=json.get(args,key) {
+        if json.is_null(value) {return ok(labels);}
+        match json.array(value) {
+            err(reason) {return err(text_join([key,"must be an array of strings"]," "));}
+            ok(items) {
+                if list_len(items)>maximum {return err(text_join([key," can contain at most ",int_text(maximum)," values"],""));}
+                for item in items {
+                    let label=option_unwrap_or(json.text(item),"");
+                    if text.trim(label)=="" {return err(text_join([key,"entries must be non-empty strings"]," "));}
+                    mcp_label(label)?;
+                    if !cli_one_of(label,labels) {push(labels,label);}
+                }
+            }
+        }
+    }
+    return ok(labels);
+}
+fn mcp_test_order(McpSuggestedTest row) -> int {return 18446744073709551615-row.score;}
+fn mcp_test_name(text relative) -> bool {
+    let path_name=text.ascii_lower(relative);
+    let basename=text.last_segment(path_name,"/");
+    for dir in text_split(path_name,"/") {if cli_one_of(dir,["test","tests","spec","specs","__tests__"]) {return true;}}
+    return text.starts_with(basename,"test_") || text_contains(basename,"_test.") || text_contains(basename,".test.") || text_contains(basename,".spec.");
+}
+fn mcp_recommend_tests(McpWorkspace ws,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,["repository","paths","base","head","limit"])?;
+    let name=mcp_required_text(args,"repository")?;
+    let repo=mcp_repo(ws,name)?;
+    let mut changed=mcp_optional_labels(args,"paths",50)?;
+    let base=mcp_optional_text(args,"base")?;
+    let head=option_unwrap_or(mcp_optional_text(args,"head")?,"HEAD");
+    if list_len(changed)==0 {
+        let from=option_ok_or(base,"provide paths or a base revision")?;
+        mcp_validate_revision(from,"base")?;
+        mcp_validate_revision(head,"head")?;
+        mcp_check_git(repo)?;
+        match git.files_between(sdk_path(),repo.root,from,head) {
+            err(reason) {return err(mcp_git_failure(name,reason));}
+            ok(difference) {changed=text.lines(difference.content);}
+        }
+    } else if let some(value)=base {return err("base is only valid when paths is omitted or empty");}
+    let mut unique=map<text,bool>();
+    for item in changed {if mcp_path_allowed(ws,item) {put(unique,item,true);}}
+    changed=map_keys(unique);
+    let limit=mcp_bounded_arg(args,"limit",20,100)?;
+    let mut tokens=map<text,bool>();
+    let mut areas=map<text,bool>();
+    for item in changed {
+        for token in mcp_tokenize(item) {if !cli_one_of(token,["src","lib","main","index"]) {put(tokens,token,true);}}
+        put(areas,text_split(item,"/")[0],true);
+    }
+    let mut candidates=list<McpSuggestedTest>();
+    for item in mcp_files(repo)? {
+        if !mcp_test_name(item) || !mcp_path_allowed(ws,item) {continue;}
+        let mut seen=map<text,bool>();
+        for term in mcp_tokenize(item) {if let some(exists)=map_get(tokens,term) {put(seen,term,true);}}
+        let overlap=list_len(map_keys(seen));
+        let mut reasons=["test-like path"];
+        let mut score=overlap*4+1;
+        if overlap>0 {push(reasons,text_join([int_text(overlap)," changed-path term matches"],""));}
+        if let some(found)=map_get(areas,text_split(item,"/")[0]) {score+=2;push(reasons,"same top-level area");}
+        push(candidates,McpSuggestedTest(item,score,reasons));
+    }
+    let mut selected=list<McpSuggestedTest>();
+    for row in sorted_by(candidates,mcp_test_order) {if list_len(selected)==limit {break;} push(selected,row);}
+    let message=text_join(["Recommended ",int_text(list_len(selected))," test files for ",int_text(list_len(changed))," changed path(s) in ",name,"; no tests were executed."],"");
+    let limitations="Recommendations use local names and directory proximity; use cochange_analysis for additional historical evidence.";
+    return mcp_success(message,json.value(McpTestReport(name,changed,base,head,selected,false,limitations))?);
+}

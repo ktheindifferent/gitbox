@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std encoding;
+use std fs;
+use std io;
+use std json;
+use std text;
+use std time;
+use std task;
+
+json struct McpToolMetric(int calls,int errors,int total_latency_ms,int max_latency_ms);
+json struct McpMetrics(int version,int started_unix_seconds,int updated_unix_seconds,map<text,McpToolMetric> tool_calls,int shard_cache_hits,int shard_cache_misses,int index_invalidations,int watcher_events,int daemon_clients);
+json struct McpTopTool(text name,int calls,int errors,int average_latency_ms,int max_latency_ms);
+json struct McpTopPaths(path socket,path log,path metrics,path memory,path contexts,path hot_index,path global_cache);
+json struct McpTop(bool daemon_running,int total_calls,int total_errors,int shard_cache_hits,int shard_cache_misses,int index_invalidations,int watcher_events,int daemon_clients,int started_unix_seconds,int updated_unix_seconds,int cache_bytes,int hot_cache_bytes,int context_packs,int log_bytes,list<McpTopTool> tools,McpTopPaths paths);
+
+fn mcp_load_metrics(path file,int now) -> McpMetrics {
+    if let ok(data)=fs.read_regular_bounded(file,2097152) {
+        if let ok(raw)=encoding.text(data) {
+            let parsed: result<McpMetrics> = json.decode(raw);
+            if let ok(store)=parsed {if store.version==1 {return store;}}
+        }
+    }
+    return McpMetrics(1,now,now,map<text,McpToolMetric>(),0,0,0,0,0);
+}
+fn mcp_write_metric(McpWorkspace ws,option<text> name,text event,bool failed,int elapsed) -> result<unit> {
+    let directory=mcp_data_directory(ws)?;
+    let made=fs.create_dirs(directory)?;
+    let guard=fs.lock_dir(directory)?;
+    let file=fs.join(directory,"metrics.json");
+    let now=time.unix_ms()?/1000;
+    let mut store=mcp_load_metrics(file,now);
+    if let some(label)=name {
+        let mut calls=store.tool_calls;
+        let mut metric=option_unwrap_or(map_get(calls,label),McpToolMetric(0,0,0,0));
+        metric.calls+=1;
+        if failed {metric.errors+=1;}
+        metric.total_latency_ms+=elapsed;
+        if elapsed>metric.max_latency_ms {metric.max_latency_ms=elapsed;}
+        put(calls,label,metric);
+        store.tool_calls=calls;
+    } else if event=="clients" {store.daemon_clients+=1;}
+    else if event=="invalidations" {store.index_invalidations+=1;}
+    else if event=="watcher" {store.watcher_events+=1;}
+    else if event=="shard_hits" {store.shard_cache_hits+=elapsed;}
+    else if event=="shard_misses" {store.shard_cache_misses+=elapsed;}
+    else if event!="flush" {return err("unknown MCP metric event");}
+    store.updated_unix_seconds=now;
+    return fs.replace_text_with_mode(file,json.encode_record_pretty(store)?,0o600);
+}
+fn mcp_record_metric(McpWorkspace ws,text name,bool is_error,int elapsed_ms) -> result<unit> {
+    return mcp_write_metric(ws,some(name),"",is_error,elapsed_ms);
+}
+fn mcp_metric_event(McpWorkspace ws,text event) -> result<unit> {
+    return mcp_write_metric(ws,none(),event,false,0);
+}
+
+fn mcp_file_size(path file) -> int {
+    if let some(parent)=fs.parent(file) {
+        if let ok(info)=fs.scoped_file_info(parent,mcp_basename(file,"")) {return info.size;}
+    }
+    return 0;
+}
+fn mcp_context_count(path file) -> int {
+    if let ok(active)=mcp_context_entries(file) {return list_len(active);}
+    return 0;
+}
+fn mcp_top_snapshot(McpWorkspace ws) -> result<McpTop> {
+    let now=time.unix_ms()?/1000;
+    let runtime=mcp_socket_paths(ws.target)?;
+    let mut cache=mcp_index_cache_path(ws)?;
+    let hot=mcp_hot_path(cache)?;
+    if fs.link_kind(cache)?=="missing" {
+        let earlier=mcp_v10_path(mcp_workspace_identity(ws)?);
+        if fs.link_kind(earlier)?=="file" {cache=earlier;}
+    }
+    let data=mcp_data_directory(ws)?;
+    let paths=McpTopPaths(runtime.socket,runtime.log,fs.join(data,"metrics.json"),fs.join(data,"memory.json"),fs.join(data,"contexts.json"),hot,cache);
+    let store=mcp_load_metrics(paths.metrics,now);
+    let mut running=false;
+    if let ok(connection)=io.local_connect(runtime.socket,750) {if let some(stream)=connection {running=true;}}
+    let mut tools=list<McpTopTool>();
+    let mut calls=0;
+    let mut errors=0;
+    for key in map_keys(store.tool_calls) {
+        if let some(metric)=map_get(store.tool_calls,key) {
+            let average=if metric.calls>0 {metric.total_latency_ms/metric.calls} else {0};
+            push(tools,McpTopTool(key,metric.calls,metric.errors,average,metric.max_latency_ms));
+            calls+=metric.calls;errors+=metric.errors;
+        }
+    }
+    return ok(McpTop(running,calls,errors,store.shard_cache_hits,store.shard_cache_misses,store.index_invalidations,store.watcher_events,store.daemon_clients,store.started_unix_seconds,store.updated_unix_seconds,mcp_file_size(cache),mcp_file_size(hot),mcp_context_count(paths.contexts),mcp_file_size(runtime.log),tools,paths));
+}
+
+json struct McpObservability(McpMetrics metrics,list<text> loaded_shards,bool global_index_loaded,option<json.Value> last_retrieval);
+json struct McpDaemonFiles(path socket,path log,path pid);
+fn mcp_observed_state(McpWorkspace ws,McpRetrievalState state) -> result<McpObservability> {
+    let file=fs.join(mcp_data_directory(ws)?,"metrics.json");
+    let store=mcp_load_metrics(file,time.unix_ms()?/1000);
+    let global=list_len(task.cache_keys(state.global))>0;
+    return ok(McpObservability(store,mcp_loaded_names(state),global,task.cache_peek(state.snapshots,"trace")));
+}
+fn mcp_observability(McpWorkspace ws,json.Value args,McpRetrievalState state) -> result<json.Value> {
+    mcp_argument_keys(args,list<text>())?;
+    mcp_metric_event(ws,"flush")?;
+    let observed=mcp_observed_state(ws,state)?;
+    let files=mcp_socket_paths(ws.target)?;
+    let data=mcp_data_directory(ws)?;
+    let mut raw=json.value(observed)?;
+    raw=json.with_field(raw,"metrics_path",json.value(fs.join(data,"metrics.json"))?)?;
+    raw=json.with_field(raw,"memory_path",json.value(fs.join(data,"memory.json"))?)?;
+    raw=json.with_field(raw,"daemon",json.value(McpDaemonFiles(files.socket,files.log,files.pid))?)?;
+    let mut count=0;let mut errors=0;
+    for key in map_keys(observed.metrics.tool_calls) {
+        if let some(metric)=map_get(observed.metrics.tool_calls,key) {count+=metric.calls;errors+=metric.errors;}
+    }
+    return mcp_success(text_join(["Gitbox MCP metrics: ",int_text(count)," tool calls, ",int_text(errors)," errors, ",int_text(observed.metrics.shard_cache_hits)," warm shard hits, ",int_text(observed.metrics.shard_cache_misses)," cold shard loads, ",int_text(list_len(observed.loaded_shards))," loaded shards."],""),raw);
+}

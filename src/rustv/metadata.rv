@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std http;
+use std json;
+use std text;
+use std url;
+
+struct MetadataFilter(option<bool> fork, option<int> stars, option<int> contributors, list<text> languages, list<text> licenses);
+fn all_metadata() -> MetadataFilter {return MetadataFilter(none(),none(),none(),list<text>(),list<text>());}
+fn metadata_key(text key) -> bool {
+    return key=="fork" || key=="min_stars" || key=="min_contributors" || key=="language" || key=="license";
+}
+fn with_metadata_filter(MetadataFilter input,text key,text value) -> result<MetadataFilter> {
+    let mut filter=input;
+    if key=="fork" {
+        match filter.fork {some(old) {return err("duplicate fork filter");} none() {}}
+        filter.fork=some(setting_bool(text.ascii_lower(value))?);
+    } else if key=="min_stars" {
+        match filter.stars {some(old) {return err("duplicate star filter");} none() {}}
+        filter.stars=some(parse_int(value)?);
+    } else if key=="min_contributors" {
+        match filter.contributors {some(old) {return err("duplicate contributor filter");} none() {}}
+        filter.contributors=some(parse_int(value)?);
+    } else {
+        let wanted=text.ascii_lower(text.trim(value));
+        if wanted=="" || text.starts_with(wanted,"-") {return err("expected a nonempty filter value");}
+        if key=="language" {let mut values=filter.languages;push(values,wanted);filter.languages=values;}
+        else {let mut values=filter.licenses;push(values,wanted);filter.licenses=values;}
+    }
+    return ok(filter);
+}
+
+fn repo_fork(text provider,json.Value entry,bool detail) -> option<bool> {
+    if provider=="gitlab" {
+        match json.get(entry,"forked_from_project") {some(v) {return some(!json.is_null(v));} none() {}}
+        match json.get(entry,"mr_default_target_self") {some(v) {return some(true);} none() {}}
+        if detail {return some(false);}
+    } else {match json.get(entry,"fork") {some(v) {return json.bool(v);} none() {}}}
+    return none();
+}
+fn repo_licenses(text provider,json.Value entry) -> option<list<text>> {
+    let mut values=list<text>();
+    if provider=="gitea" {
+        match json.get(entry,"licenses") {
+            some(raw) {
+                match json.array(raw) {
+                    ok(items) {for item in items {match json.text(item) {some(s) {push(values,text.ascii_lower(s));} none() {}}}}
+                    err(reason) {}
+                }
+                return some(values);
+            }
+            none() {}
+        }
+    }
+    match json.get(entry,"license") {
+        some(item) {
+            if provider=="gitea" {match json.text(item) {some(s) {push(values,text.ascii_lower(s));} none() {}}}
+            else {
+                for key in ["spdx_id","key"] {
+                    match field_text(item,key,key) {
+                        some(s) {let id=text.ascii_lower(s);if id!="noassertion" {push(values,id);break;}}
+                        none() {}
+                    }
+                }
+            }
+            return some(values);
+        }
+        none() {return none();}
+    }
+}
+fn any_exact(list<text> wanted,list<text> actual) -> bool {
+    for a in actual {for w in wanted {if w==text.ascii_lower(a) {return true;}}}
+    return false;
+}
+fn uint_field(json.Value entry,text key) -> option<int> {
+    match json.get(entry,key) {some(v) {return json.int(v);} none() {return none();}}
+}
+fn numeric_min(option<int> value) -> int {
+    match value {some(n) {return n;} none() {return 0;}}
+}
+fn forge_get(text address, map<text,text> headers, bool probe) -> result<http.Response> {
+    let retries = if probe {0} else {3};
+    let response = http.get_retry_all(address, headers, 67108864, retries, 2, 120)?;
+    if probe && response.status == 404 {return ok(response);}
+    if response.status < 200 || response.status >= 300 {
+        return err(text_join(["API request failed for ", address, ": HTTP ", int_text(response.status)], ""));
+    }
+    return ok(response);
+}
+fn language_fields(text body) -> result<map<text,json.Value>> {return json.decode(body);}
+fn enough_contributors(Forge config, text base, map<text,text> headers, int minimum) -> result<bool> {
+    if minimum==0 {return ok(true);}
+    if config.provider=="gitea" {return err("Gitea has no public commit-contributor endpoint");}
+    let suffix=if config.provider=="gitlab" {"/repository/contributors?per_page=100&page="} else {"/contributors?anon=true&per_page=100&page="};
+    let prefix=text_join([base,suffix],"");
+    let mut page=1;
+    let mut count=0;
+    let mut seen=map<text,bool>();
+    let mut address=text_join([prefix,"1"],"");
+    while page<=100000 {
+        match map_get(seen,address) {some(repeated) {return err("repeated contributor continuation");} none() {}}
+        put(seen,address,true);
+        let response=forge_get(address,headers,false)?;
+        let length=if text.trim(response.body)=="" {0} else {list_len(json.raw_array(response.body)?)};
+        count=count+length;
+        if count>=minimum {return ok(true);}
+        page=page+1;
+        match http.link(response,"next") {
+            some(link) {address=url.scoped(api_scope(config),address,link)?;}
+            none() {
+                if length!=100 {return ok(false);}
+                address=text_join([prefix,int_text(page)],"");
+            }
+        }
+    }
+    return err("too many contributor pages");
+}
+fn needs_metadata(MetadataFilter filter) -> bool {
+    match filter.fork {some(flag) {return true;} none() {}}
+    return numeric_min(filter.stars)>0 || numeric_min(filter.contributors)>0 || list_len(filter.licenses)>0 || list_len(filter.languages)>0;
+}
+fn selected_metadata(Forge config, ListedRepo row, json.Value raw, map<text,text> headers) -> result<bool> {
+    let filter=config.metadata;
+    let stars=numeric_min(filter.stars);
+    let contributors=numeric_min(filter.contributors);
+    let mut has_fork=false;
+    match filter.fork {some(flag) {has_fork=true;} none() {}}
+    if !valid_relative(row.full_name) {return err("invalid repository name for metadata request");}
+    let mut base="";
+    if config.provider=="gitlab" {
+        let id=uint_field(raw,"id");
+        let mut identifier=url.segment(row.full_name);
+        match id {some(n) {identifier=int_text(n);} none() {}}
+        base=text_join([api_scope(config),"/projects/",identifier],"");
+    } else {
+        let mut parts=list<text>();
+        for part in text_split(row.full_name,"/") {push(parts,url.segment(part));}
+        base=text_join([api_scope(config),"/repos/",text_join(parts,"/")],"");
+    }
+    let stars_key=if config.provider=="github" {"stargazers_count"} else {if config.provider=="gitea" {"stars_count"} else {"star_count"}};
+    let mut entry=raw;
+    let mut fork_done=!has_fork;
+    let mut stars_done=stars==0;
+    let mut license_done=list_len(filter.licenses)==0;
+    for detail in [false,true] {
+        if !fork_done {
+            match repo_fork(config.provider,entry,detail) {
+                some(actual) {match filter.fork {some(wanted) {if wanted!=actual {return ok(false);}} none() {}} fork_done=true;}
+                none() {}
+            }
+        }
+        if !stars_done {
+            match uint_field(entry,stars_key) {some(n) {if n<stars {return ok(false);} stars_done=true;} none() {}}
+        }
+        if !license_done {
+            match repo_licenses(config.provider,entry) {
+                some(values) {if !any_exact(filter.licenses,values) {return ok(false);} license_done=true;}
+                none() {}
+            }
+        }
+        if fork_done && stars_done && license_done {break;}
+        if detail {return err(text_join([row.full_name,"did not expose required repository metadata"]," "));}
+        let query=if config.provider=="gitlab" && list_len(filter.licenses)>0 {"?license=true"} else {""};
+        let response=forge_get(text_join([base,query],""),headers,false)?;
+        entry=json.parse(response.body)?;
+        if config.scope!="account" && !public_record(config,entry,row.clone_url)? {return err("repository detail is not public");}
+    }
+    if list_len(filter.languages)>0 {
+        let response=forge_get(text_join([base,"/languages"],""),headers,false)?;
+        if !any_exact(filter.languages,map_keys(language_fields(response.body)?)) {return ok(false);}
+    }
+    return enough_contributors(config,base,headers,contributors);
+}

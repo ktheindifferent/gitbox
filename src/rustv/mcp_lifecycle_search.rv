@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std text;
+use std git;
+use std time;
+use std math;
+use std task;
+use std json;
+use sdk gitbox_storage;
+
+json struct McpLifecycleReady(text repository,bool warm,json.Value index,text lifecycle_policy);
+json struct McpLifecycleCold(text repository,bool warm,option<json.Value> index,text lifecycle_policy,int deadline_ms);
+struct McpGrepCandidate(f64 score,text path,int line);
+fn mcp_grep_score(McpGrepCandidate row) -> int {return 18446744073709551615-math.bits64(row.score);}
+fn mcp_grep_path(McpGrepCandidate row) -> text {return row.path;}
+fn mcp_grep_line(McpGrepCandidate row) -> int {return row.line;}
+fn mcp_bounded_grep(McpWorkspace ws,McpRepository repo,text query,int limit) -> result<list<McpSearchHit>> {
+    let mut hits=list<McpSearchHit>();if repo.artifact {return ok(hits);}
+    let terms=mcp_terms(query,8);if list_len(terms)==0 {return ok(hits);}
+    let selection=mcp_filter_git_paths(ws,git.tracked_paths(sdk_path(),repo.root,2000)?);
+    if list_len(selection.paths)==0 {return ok(hits);}
+    let results=git.grep_worktree(sdk_path(),repo.root,terms,selection.paths,2000)?;
+    let mut rows=list<McpGrepCandidate>();
+    for row in results.entries {
+        if row.line==0 || !mcp_path_allowed(ws,row.path) {continue;}
+        let content=text.ascii_lower(row.content);let p=text.ascii_lower(row.path);
+        let mut matches=0;let mut paths=0;
+        for term in terms {
+            let path_match=text_contains(p,term);
+            if path_match {paths+=1;}
+            if path_match || text_contains(content,term) {matches+=1;}
+        }
+        if matches>0 {push(rows,McpGrepCandidate(math.real(matches)+math.real(paths)*0.35f64,row.path,row.line));}
+    }
+    let security=mcp_member(ws.config,"security",json.parse("{}")?);
+    let redact=mcp_flag(security,"redact_secrets",true)?;
+    let scan=mcp_flag(security,"scan_prompt_injection",true)?;
+    for row in sorted_by(sorted_by(sorted_by(rows,mcp_grep_line),mcp_grep_path),mcp_grep_score) {
+        let mut covered=false;
+        for previous in hits {
+            if previous.path==row.path {
+                let distance=if previous.start_line<row.line {row.line-previous.start_line} else {previous.start_line-row.line};
+                if distance<=28 {covered=true;break;}
+            }
+        }
+        if covered {continue;}
+        let start=if row.line>4 {row.line-4} else {1};
+        if let ok(excerpt)=mcp_file_excerpt(repo,row.path,start,row.line+8,12288) {
+            let safe=if redact {mcp_sanitize(excerpt.content)} else {McpSanitized(excerpt.content,0)};
+            let mut rules=list<text>();if scan {rules=await_rust(gitbox_storage.text_rules(row.path,excerpt.content));}
+            let score=row.score/math.real(list_len(terms));
+            push(hits,McpSearchHit(repo.name,row.path,start,excerpt.end_line,score,score,0.0f64,"bounded-git-grep",none(),rules,safe.count,safe.content));
+            if list_len(hits)==limit {break;}
+        }
+    }
+    return ok(hits);
+}
+fn mcp_lifecycle_search(McpWorkspace ws,McpRetrievalState state,text query,option<text> selected,list<text> tags,int limit,int repository_limit) -> result<McpSearchBatch> {
+    let start=time.monotonic_ms();let cap=if repository_limit<1 {repository_limit} else {1};
+    let routes=mcp_route(ws,state,query,selected,tags,cap)?;
+    let mut hits=list<McpSearchHit>();let mut reports=list<json.Value>();let mut warm=0;let mut misses=0;
+    for route in routes {
+        let prior=cli_one_of(route.repository,mcp_loaded_names(state));let mut loaded=none();
+        match mcp_ready_shard(ws,state,route.repository,16777216) {
+            ok(result) {loaded=result;}
+            err(reason) {stderr(text_join(["[gitbox-mcp] lifecycle ready segment skipped for ",route.repository,": ",reason],""));}
+        }
+        if let some(shard)=loaded {
+            warm+=1;
+            let ranked=mcp_rank(ws,shard.files,query,some(route.repository),tags,"hybrid",limit)?;
+            let boost=1.0f64+(if route.score>25.0f64 {0.25f64} else {route.score/100.0f64});
+            for row in mcp_show_ranks(ws,ranked.hits,boost) {push(hits,row);}
+            push(reports,json.value(McpLifecycleReady(route.repository,prior,mcp_index_summary(shard.stats)?,"small-verified-ready-segment"))?);
+        } else {
+            misses+=1;let repo=mcp_repo(ws,route.repository)?;
+            match mcp_bounded_grep(ws,repo,query,limit) {
+                ok(rows) {for row in rows {push(hits,row);}}
+                err(reason) {stderr(text_join(["[gitbox-mcp] bounded lifecycle grep skipped for ",repo.name,": ",reason],""));}
+            }
+            push(reports,json.value(McpLifecycleCold(repo.name,false,none(),"bounded-git-grep",2000))?);
+        }
+    }
+    let merged=mcp_merge_hits(hits,limit);
+    let trace=McpRetrievalTrace(query,"lifecycle-bounded-hybrid",selected,routes,mcp_loaded_names(state),warm,misses,list_len(hits),list_len(merged),time.monotonic_ms()-start);
+    task.cache_put(state.snapshots,"trace",json.value(trace)?);
+    if warm>0 {let metric=mcp_write_metric(ws,none(),"shard_hits",false,warm);}
+    if misses>0 {let metric=mcp_write_metric(ws,none(),"shard_misses",false,misses);}
+    return ok(McpSearchBatch(merged,trace,reports,list<McpExpansion>(),json.value(McpSearchShards("repository_shards",reports))?));
+}

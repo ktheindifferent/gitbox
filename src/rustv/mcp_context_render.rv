@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std json;
+use std text;
+json struct McpContextResource(text type,text uri,text name,text title,text description,text mimeType);
+json struct McpRendered(list<json.Value> content,json.Value structuredContent,bool isError);
+
+fn mcp_context_array(json.Value obj,text key) -> list<json.Value> {
+    if let some(v)=json.get(obj,key) {if let ok(items)=json.array(v) {return items;}}
+    return list<json.Value>();
+}
+fn mcp_array_prefix(list<json.Value> items,int limit) -> list<json.Value> {
+    let mut result_items=list<json.Value>();for row in items {if list_len(result_items)==limit {break;} push(result_items,row);}
+    return result_items;
+}
+fn mcp_context_word(json.Value obj,text key) -> text {return option_unwrap_or(mcp_field(obj,key),"");}
+fn mcp_context_number(json.Value obj,text key) -> text {if let some(value)=json.get(obj,key) {return json.encode(value);} return "null";}
+fn mcp_render_context(json.Value data) -> result<json.Value> {
+    let empty=json.parse("{}")?;
+    let context=mcp_member(data,"context",empty);
+    let evidence=mcp_context_array(data,"evidence");
+    let mut lines=[text_join(["Context ",mcp_context_word(context,"id")," (about ",mcp_context_number(data,"approximate_tokens"),"/",mcp_context_number(data,"token_budget")," tokens)\n"],"")];
+    let mut links=list<json.Value>();let mut seen=map<text,bool>();
+    let mut pos=0;
+    for hit in evidence {
+        pos+=1;
+        let repo=mcp_context_word(hit,"repository");let file=mcp_context_word(hit,"path");
+        let name=text_join([repo,"/",file],"");
+        push(lines,text_join(["\n",int_text(pos),". ",name,":",mcp_context_number(hit,"start_line"),"-",mcp_context_number(hit,"end_line")," [",mcp_context_word(hit,"chunk_kind"),"]\n",mcp_context_word(hit,"content"),"\n"],""));
+        let key=json.encode_record([repo,file])?;
+        if list_len(links)<20 {if let none()=map_get(seen,key) {
+            put(seen,key,true);
+            push(links,json.value(McpContextResource("resource_link",mcp_file_uri(repo,file),name,name,"Bounded local source evidence from Gitbox",mcp_file_mime(file)))?);
+        }}
+    }
+    let edges=mcp_context_array(data,"dependency_edges");
+    if list_len(edges)>0 {
+        push(lines,"\nResolved repository dependencies:\n");
+        for edge in mcp_array_prefix(edges,30) {push(lines,text_join(["- ",mcp_context_word(edge,"from_repository")," -> ",option_unwrap_or(mcp_field(edge,"to_repository"),"external")," via ",mcp_context_word(edge,"dependency")," (",mcp_context_word(edge,"path"),":",mcp_context_number(edge,"line"),")\n"],""));}
+    }
+    let memory=mcp_context_array(data,"project_memory");
+    if list_len(memory)>0 {
+        push(lines,"\nRelevant explicit project memory:\n");
+        for fact in memory {push(lines,text_join(["- ",mcp_context_word(fact,"id"),": ",mcp_context_word(fact,"fact"),"\n"],""));}
+    }
+    let facts=mcp_context_array(data,"engineering_facts");
+    if list_len(facts)>0 {
+        push(lines,"\nRelevant structured engineering evidence:\n");
+        for fact in mcp_array_prefix(facts,20) {push(lines,text_join(["- [",mcp_context_word(fact,"category"),"] ",mcp_context_word(fact,"name"),": ",mcp_context_word(fact,"message")," at ",mcp_context_word(fact,"repository"),"/",mcp_context_word(fact,"path"),":",mcp_context_number(fact,"line"),"\n"],""));}
+    }
+    let mut content=[json.value(McpTextItem("text",text.trim_end(text_join(lines,""))))?];
+    for link in links {push(content,link);}
+    return json.value(McpRendered(content,data,false));
+}
+fn mcp_fit_context(json.Value original,int budget) -> result<json.Value> {
+    let mut data=original;
+    let empty=json.parse("{}")?;
+    while text.byte_len(json.encode(mcp_render_context(data)?))>budget*4 {
+        data=json.with_field(data,"budget_limited",json.value(true)?)?;
+        let idx=mcp_member(data,"index",empty);
+        if let some(shards)=json.get(idx,"shards") {
+            data=json.with_field(data,"index",json.parse("{\"strategy\":\"repository_shards\",\"details_omitted\":true}")?)?;
+            let mode=mcp_context_word(mcp_member(data,"retrieval_trace",empty),"mode");
+            let trace=json.with_field(json.parse("{\"details_omitted\":true}")?,"mode",json.value(mode)?)?;
+            data=json.with_field(data,"retrieval_trace",trace)?;continue;
+        }
+        let mut cut=false;
+        for key in ["dependency_edges","contracts","definitions","exact_index_facts","engineering_facts","git_status","project_memory"] {
+            let items=mcp_context_array(data,key);
+            if list_len(items)>0 {data=json.with_field(data,key,json.value(mcp_array_prefix(items,list_len(items)-1))?)?;cut=true;break;}
+        }
+        if cut {continue;}
+        let evidence=mcp_context_array(data,"evidence");let count=list_len(evidence);
+        if count==0 {return err("token_budget is too small for the context metadata; increase it or shorten query/tags");}
+        let mut replacement=mcp_array_prefix(evidence,count-1);
+        if count==1 {
+            let item=evidence[0];let parts=text_split(mcp_context_word(item,"content"),"\n");
+            if list_len(parts)>1 {
+                let mut keep=list<text>();for part in parts {if list_len(keep)+1==list_len(parts) {break;} push(keep,part);}
+                let shortened=text.trim_end(text_join(keep,"\n"));
+                let mut hit=json.with_field(item,"content",json.value(shortened)?)?;
+                let start=option_unwrap_or(mcp_optional_int(item,"start_line")?,1);
+                hit=json.with_field(hit,"end_line",json.value(start+list_len(text.lines(shortened))-1)?)?;
+                push(replacement,hit);
+            }
+        }
+        data=json.with_field(data,"evidence",json.value(replacement)?)?;
+    }
+    return ok(data);
+}

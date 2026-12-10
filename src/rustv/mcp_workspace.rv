@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std fs;
+use std text;
+use std json;
+use std toml;
+use std url;
+use std encoding;
+use std git;
+
+json struct McpRepository(text name, path root, text relative_root, list<text> tags, json.Value weight, bool artifact,option<path> worktree_main,option<text> worktree_branch);
+struct McpWorkspace(path target, path root, list<path> roots, list<McpRepository> repositories, json.Value config);
+
+fn mcp_member(json.Value object, text key, json.Value fallback) -> json.Value {
+    if let some(item) = json.get(object,key) {return item;}
+    return fallback;
+}
+fn mcp_names(json.Value object) -> result<list<text>> {
+    if let some(keys) = json.keys(object) {return ok(keys);}
+    return err("expected a table");
+}
+fn mcp_fields(json.Value object, list<text> allowed) -> result<unit> {
+    for key in mcp_names(object)? {
+        if !cli_one_of(key,allowed) {return err(text_join(["unknown field",key]," "));}
+    }
+    return ok(());
+}
+fn mcp_strings(json.Value object, text key) -> result<list<text>> {
+    let mut items=list<text>();
+    if let some(field)=json.get(object,key) {
+        for item in json.array(field)? {
+            if let some(value)=json.text(item) {push(items,value);}
+            else {return err(text_join([key,"must be a list of strings"]," "));}
+        }
+    }
+    return ok(items);
+}
+fn mcp_string(json.Value object, text key, text fallback) -> result<text> {
+    if let some(field)=json.get(object,key) {
+        if let some(value)=json.text(field) {return ok(value);}
+        return err(text_join([key,"must be a string"]," "));
+    }
+    return ok(fallback);
+}
+fn mcp_flag(json.Value object, text key, bool fallback) -> result<bool> {
+    if let some(field)=json.get(object,key) {
+        if let some(value)=json.bool(field) {return ok(value);}
+        return err(text_join([key,"must be a boolean"]," "));
+    }
+    return ok(fallback);
+}
+fn mcp_range(json.Value object, text key, int low, int high) -> result<unit> {
+    if let some(field)=json.get(object,key) {
+        if let some(n)=json.int(field) {if n>=low && n<=high {return ok(());}}
+        return err(text_join([key,"must be between",int_text(low),"and",int_text(high)]," "));
+    }
+    return ok(());
+}
+fn mcp_printable(text value, int limit) -> bool {
+    return value!="" && text.byte_len(value)<=limit && !text.has_control(value);
+}
+fn mcp_label(text value) -> result<unit> {
+    if !mcp_printable(value,128) || value=="." || value==".." {return err("repository aliases and tags must be 1-128 printable characters");}
+    return ok(());
+}
+fn mcp_validate_settings(json.Value settings, bool artifact) -> result<unit> {
+    let keys=if artifact {["path","tags","weight"]} else {["alias","tags","weight"]};
+    mcp_fields(settings,keys)?;
+    if artifact {
+        let location=mcp_string(settings,"path","")?;
+        if !mcp_printable(location,4096) || text.trim(location)=="" {return err("artifact path must be a non-empty printable path");}
+    } else if let some(alias)=json.get(settings,"alias") {mcp_label(mcp_string(settings,"alias","")?)?;}
+    for tag in mcp_strings(settings,"tags")? {mcp_label(tag)?;}
+    if let some(weight)=json.get(settings,"weight") {
+        if !json.number_between(weight,json.parse("0.1")?,json.parse("10.0")?) {return err("retrieval weight must be between 0.1 and 10.0");}
+    }
+    return ok(());
+}
+fn mcp_validate_config(json.Value config, path source) -> result<unit> {
+    mcp_fields(config,["version","roots","include","exclude","max_file_bytes","max_index_files","max_index_bytes","max_index_chunks","max_shard_files","max_shard_bytes","max_shard_chunks","route_repositories","max_loaded_shards","freshness_interval_seconds","include_linked_worktrees","repositories","artifacts","security"])?;
+    if let some(version)=json.get(config,"version") {
+        if json.encode(version)!="1" {return err(text_join(["unsupported Gitbox MCP collection version",json.encode(version),"in",fs.display(source)]," "));}
+    }
+    mcp_range(config,"max_file_bytes",1024,67108864)?;
+    for key in ["max_index_files","max_shard_files"] {mcp_range(config,key,1,1000000)?;}
+    for key in ["max_index_bytes","max_shard_bytes"] {mcp_range(config,key,1024,68719476736)?;}
+    for key in ["max_index_chunks","max_shard_chunks"] {mcp_range(config,key,1,5000000)?;}
+    for key in ["route_repositories","max_loaded_shards"] {mcp_range(config,key,1,50)?;}
+    mcp_range(config,"freshness_interval_seconds",1,3600)?;
+    let linked=mcp_flag(config,"include_linked_worktrees",true)?;
+    for key in ["include","exclude"] {
+        for pattern in mcp_strings(config,key)? {if !mcp_printable(pattern,4096) {return err("include/exclude patterns must be 1-4096 printable characters");}}
+    }
+    let empty=json.parse("{}")?;
+    let security=mcp_member(config,"security",empty);
+    mcp_fields(security,["redact_secrets","scan_prompt_injection","sensitive_path_fragments"])?;
+    let redact=mcp_flag(security,"redact_secrets",true)?;
+    let scan=mcp_flag(security,"scan_prompt_injection",true)?;
+    for fragment in mcp_strings(security,"sensitive_path_fragments")? {
+        if !mcp_printable(fragment,256) {return err("security.sensitive_path_fragments entries must be 1-256 printable characters");}
+    }
+    for section in ["repositories","artifacts"] {
+        let settings=mcp_member(config,section,empty);
+        for key in mcp_names(settings)? {
+            if section=="artifacts" {mcp_label(key)?;}
+            else if text.trim(key)=="" || text.has_control(key) {return err("repository setting keys must be non-empty printable names");}
+            mcp_validate_settings(mcp_member(settings,key,empty),section=="artifacts")?;
+        }
+    }
+    return ok(());
+}
+fn mcp_workspace_directory(path location) -> result<path> {
+    let resolved=fs.canonical(location)?;
+    if !fs.is_directory(resolved)? {return err(text_join([fs.display(location),"is not a directory"]," "));}
+    return ok(resolved);
+}
+fn mcp_basename(path location, text fallback) -> text {
+    if let some(name)=fs.file_name(location) {if let some(value)=fs.to_text(name) {return value;}}
+    return fallback;
+}
+fn mcp_relative(path location, path base) -> result<text> {
+    if let some(relative)=fs.relative_to(location,base) {
+        if fs.empty(relative) {return ok(".");}
+        let value=path_text(relative)?;
+        if text.has_control(value) {return err("repository path contains control characters");}
+        return ok(value);
+    }
+    return ok(fs.display(location));
+}
+fn mcp_discover(path base, bool linked) -> result<list<McpRepository>> {
+    let mut rows=list<McpRepository>();
+    let mut queue=[base];
+    let mut seen=map<path,bool>();
+    let mut branches=map<path,text>();
+    let mut index=0;
+    let weight=json.parse("1.0")?;
+    while index<list_len(queue) {
+        let current=queue[index];
+        index+=1;
+        if let some(metadata)=mcp_git_metadata(current)? {
+            let relative=mcp_relative(current,base)?;
+            let name=if relative=="." {mcp_basename(current,"repository")} else {relative};
+            push(rows,McpRepository(name,current,relative,list<text>(),weight,false,none(),none()));
+            put(seen,current,true);
+            continue;
+        }
+        match fs.child_directories(current) {
+            ok(children) {
+                for child in children {
+                    if !cli_one_of(mcp_basename(child,""),[".git",".gitbox","node_modules","target",".next",".cache",".venv","__pycache__"]) {push(queue,child);}
+                }
+            }
+            err(reason) {if current==base {return err(reason);} stderr(text_join(["[gitbox-mcp] skipping unreadable directory ",fs.display(current),": ",reason],""));}
+        }
+    }
+    if linked {
+        let seeds=rows;
+        for seed in seeds {
+            let seed_meta=mcp_git_metadata(seed.root)?;
+            if let some(common)=seed_meta {
+                if let ok(worktrees)=git.worktrees(seed.root) {
+                    for tree in worktrees {
+                        if let some(branch)=tree.branch {put(branches,tree.root,branch);}
+                        if let some(known)=map_get(seen,tree.root) {continue;}
+                        if let ok(metadata)=mcp_git_metadata(tree.root) {
+                            if let some(other)=metadata {
+                                if other==common {
+                                    let name=text.truncate_utf8(text_join([seed.name,"@",tree.label],""),128);
+                                    push(rows,McpRepository(name,tree.root,mcp_relative(tree.root,base)?,list<text>(),weight,false,some(seed.root),tree.branch));
+                                    put(seen,tree.root,true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut discovered=list<McpRepository>();
+    for item in rows {
+        push(discovered,McpRepository(item.name,item.root,item.relative_root,item.tags,item.weight,item.artifact,item.worktree_main,map_get(branches,item.root)));
+    }
+    return ok(discovered);
+}
+fn mcp_workspace_open(path location) -> result<McpWorkspace> {
+    let mut target=location;
+    match fs.canonical(location) {ok(value) {target=value;} err(reason) {return err(text_join(["cannot open Gitbox MCP target ",fs.display(location),": ",reason],""));}}
+    let directory=fs.is_directory(target)?;
+    if !directory && fs.link_kind(target)?!="file" {return err(text_join(["Gitbox MCP target is neither a directory nor a collection file: ",fs.display(target)],""));}
+    let anchor=if directory {target} else {option_unwrap_or(fs.parent(target),target)};
+    let source=if directory {fs.join(target,".gitbox-mcp.toml")} else {target};
+    let empty=json.parse("{}")?;
+    let mut config=empty;
+    if fs.exists(source)? && fs.link_kind(fs.canonical(source)?)?=="file" {
+        let raw=encoding.text(fs.read_bounded(source,16777216)?)?;
+        match toml.parse(raw) {
+            ok(value) {config=value;}
+            err(reason) {return err(text_join(["invalid Gitbox MCP collection ",fs.display(source),": ",reason],""));}
+        }
+    }
+    mcp_validate_config(config,source)?;
+    let mut names=mcp_strings(config,"roots")?;
+    if list_len(names)==0 {push(names,".");}
+    let mut roots=list<path>();
+    let mut unique=map<path,bool>();
+    for name in names {
+        if text.trim(name)=="" || text.has_control(name) {return err("collection roots must be non-empty paths without control characters");}
+        let resolved=mcp_workspace_directory(fs.join(anchor,name))?;
+        if let none()=map_get(unique,resolved) {push(roots,resolved);put(unique,resolved,true);}
+    }
+    let settings=mcp_member(config,"repositories",empty);
+    let linked=mcp_flag(config,"include_linked_worktrees",true)?;
+    let mut by_name=map<text,McpRepository>();
+    for base in roots {
+        let label=mcp_basename(base,"root");
+        for original in mcp_discover(base,linked)? {
+            let qualified=text_join([label,original.name],"/");
+            let prefs=mcp_member(settings,original.name,mcp_member(settings,qualified,empty));
+            let relative=if list_len(roots)==1 {original.relative_root} else {if original.relative_root=="." {label} else {text_join([label,original.relative_root],"/")}};
+            let default_name=if list_len(roots)==1 {original.name} else {if original.relative_root=="." {label} else {qualified}};
+            let name=mcp_string(prefs,"alias",default_name)?;
+            mcp_label(name)?;
+            if let some(previous)=map_get(by_name,name) {return err(text_join(["collection resolves more than one repository to name ",json.encode_record(name)?,"; add unique aliases under [repositories]"],""));}
+            put(by_name,name,McpRepository(name,original.root,relative,mcp_strings(prefs,"tags")?,mcp_member(prefs,"weight",original.weight),false,original.worktree_main,original.worktree_branch));
+        }
+    }
+    let artifacts=mcp_member(config,"artifacts",empty);
+    for key in mcp_names(artifacts)? {
+        let prefs=mcp_member(artifacts,key,empty);
+        let name=text_join(["artifact:",key],"");
+        if let some(existing)=map_get(by_name,name) {return err(text_join(["artifact source name ",json.encode_record(name)?," conflicts with a repository alias"],""));}
+        let artifact=mcp_workspace_directory(fs.join(anchor,mcp_string(prefs,"path","")?))?;
+        let mut tags=mcp_strings(prefs,"tags")?;
+        if !cli_one_of("artifact",tags) {push(tags,"artifact");}
+        let relative=mcp_relative(artifact,anchor)?;
+        put(by_name,name,McpRepository(name,artifact,relative,tags,mcp_member(prefs,"weight",json.parse("1.0")?),true,none(),none()));
+    }
+    let mut repositories=list<McpRepository>();
+    for key in map_keys(by_name) {if let some(repo)=map_get(by_name,key) {push(repositories,repo);}}
+    return ok(McpWorkspace(target,anchor,roots,repositories,config));
+}
+fn mcp_has_repo(McpWorkspace ws,text name) -> bool {
+    for repo in ws.repositories {if repo.name==name {return true;}}
+    return false;
+}
+fn mcp_catalog(McpWorkspace ws) -> result<text> {
+    let mut roots=list<text>();
+    for root in ws.roots {push(roots,text_join(["`",fs.display(root),"`"],""));}
+    let mut lines=["# Gitbox repository catalog","",text_join(["Target: `",fs.display(ws.target),"`"],""),text_join(["Roots: ",text_join(roots,", ")],""),text_join(["Repositories: ",int_text(list_len(ws.repositories))],"")];
+    for repo in ws.repositories {
+        push(lines,text_join(["- `",repo.name,"` — path `",repo.relative_root,"` — tags `",text_join(repo.tags,", "),"` — weight `",json.fixed(repo.weight,2)?,"` — map `gitbox://repository/",url.segment(repo.name),"`"],""));
+    }
+    let output=text_join(lines,"\n");
+    if text.byte_len(output)>65536 {return ok(text_join([text.truncate_utf8(output,65456),"\n\n[truncated; use list_repositories for the complete catalog]"],""));}
+    return ok(output);
+}

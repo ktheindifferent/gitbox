@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std bytes;
+use std io;
+use std json;
+
+json struct McpHookCall(text name,json.Value arguments);
+json struct McpHookRequest(text jsonrpc,text id,text method,McpHookCall params);
+json struct McpHookFields(text event,text session_id,text cwd);
+json struct McpHookPayload(text hookEventName,text additionalContext);
+
+fn mcp_hook_arguments(json.Value input) -> result<json.Value> {
+    if let none()=json.keys(input) {return err("Codex hook event must be a JSON object");}
+    let kind=mcp_field(input,"hook_event_name");
+    if let none()=kind {return err("Codex hook event is missing hook_event_name");}
+    let event=option_unwrap_or(kind,"");
+    if !cli_one_of(event,["SessionStart","UserPromptSubmit","PostCompact","PostToolUse","Stop"]) {
+        return err(text_join(["unsupported Codex hook event",json.encode_record(event)?]," "));
+    }
+    let session=option_unwrap_or(mcp_field(input,"session_id"),"");
+    if session=="" {return err("Codex hook event is missing session_id");}
+    let cwd=option_unwrap_or(mcp_field(input,"cwd"),"");
+    let arguments=json.value(McpHookFields(event,session,cwd))?;
+    let mut key="source";
+    let mut dest="source";
+    if event=="Stop" {return ok(arguments);}
+    if event=="UserPromptSubmit" {key="prompt";dest="query";}
+    if event=="PostCompact" {key="trigger";}
+    if event=="PostToolUse" {key="tool_name";dest=key;}
+    if let some(value)=mcp_field(input,key) {return json.with_field(arguments,dest,json.value(value)?);}
+    return ok(arguments);
+}
+fn mcp_hook_invoke(path target,json.Value arguments) -> result<json.Value> {
+    let ws=mcp_workspace_open(target)?;
+    let stream=mcp_get_daemon(ws,4000)?;
+    io.local_timeout(stream,4000);
+    let request=McpHookRequest("2.0","gitbox-codex-hook","tools/call",McpHookCall("lifecycle_context",arguments));
+    let sent=io.local_write_line(stream,json.encode_record(request)?)?;
+    let mut index=0;
+    while index<16 {
+        let next=io.local_read_line(stream,524287);
+        if let err(reason)=next {
+            if reason=="local socket frame exceeds size limit" {return err("Gitbox lifecycle hook response exceeded 524288 bytes");}
+            return err(text_join(["failed reading lifecycle hook response:",reason]," "));
+        }
+        let raw=next?;
+        if let none()=raw {return err("Gitbox daemon closed the lifecycle hook connection");}
+        let parsed=json.parse(option_unwrap_or(raw,""));
+        if let err(reason)=parsed {return err(text_join(["invalid lifecycle hook response:",reason]," "));}
+        let response=parsed?;
+        if option_unwrap_or(mcp_field(response,"id"),"")=="gitbox-codex-hook" {
+            if let some(error)=json.get(response,"error") {return err(text_join(["Gitbox lifecycle hook request failed:",json.encode(error)]," "));}
+            if let some(result_data)=json.get(response,"result") {return ok(result_data);}
+            return err("Gitbox lifecycle hook response has no result");
+        }
+        index=index+1;
+    }
+    return err("Gitbox lifecycle hook received too many unrelated messages");
+}
+fn mcp_hook_inner(path target) -> result<option<json.Value>> {
+    let data=io.read_stdin(2097153)?;
+    if bytes.len(data)>2097152 {return err("Codex hook event exceeded 2097152 bytes");}
+    let input=json.parse_bytes(data);
+    if let err(reason)=input {return err(text_join(["invalid Codex hook event JSON:",reason]," "));}
+    let arguments=mcp_hook_arguments(input?)?;
+    let event=option_unwrap_or(mcp_field(arguments,"event"),"");
+    let response=mcp_hook_invoke(target,arguments)?;
+    if let some(raw)=json.get(response,"isError") {
+        if option_unwrap_or(json.bool(raw),false) {return err("Gitbox lifecycle tool returned an error");}
+    }
+    if event=="PostToolUse" {return ok(none());}
+    let mut packet=json.parse("{\"continue\":true}")?;
+    if event!="Stop" {
+        if let some(structured)=json.get(response,"structuredContent") {
+            if let some(output)=json.get(structured,"hookSpecificOutput") {
+                if let some(additional)=mcp_field(output,"additionalContext") {
+                    if additional!="" {packet=json.with_field(packet,"hookSpecificOutput",json.value(McpHookPayload(event,additional))?)?;}
+                }
+            }
+        }
+    }
+    return ok(some(packet));
+}
+fn mcp_hook(path target) -> result<int> {
+    match mcp_hook_inner(target) {
+        ok(output) {if let some(packet)=output {let wrote=io.write_line(json.encode(packet))?;}}
+        err(reason) {stderr(text_join(["[gitbox-hook] context skipped:",reason]," "));}
+    }
+    return ok(0);
+}

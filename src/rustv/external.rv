@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std json;
+use std text;
+use std url;
+
+fn public_base(text provider,text site) -> result<text> {
+    if text_contains(site,"?") || text_contains(site,"#") {return err("site URL may not contain query or fragment");}
+    let valid=url.scoped(site,site,site)?;
+    let base=text.trim_end_slashes(valid);
+    if provider=="gitea" {return ok(base);}
+    if provider=="github" {
+        if base=="https://github.com" || base=="https://www.github.com" {return ok("https://api.github.com");}
+        if text.ends_with(base,"/api/v3") {return ok(base);}
+        return ok(text_join([base,"/api/v3"],""));
+    }
+    if provider=="gitlab" {
+        if text.ends_with(base,"/api/v4") {return ok(base);}
+        return ok(text_join([base,"/api/v4"],""));
+    }
+    return err("unknown provider");
+}
+fn cursor_pages(Forge config) -> bool {
+    return config.scope!="account" && (config.provider=="gitlab" || config.provider=="github" && config.scope=="all");
+}
+fn external_page(Forge config,int page) -> text {
+    let base=api_scope(config);
+    let owner=url.segment(config.owner);
+    let n=int_text(page);
+    if config.provider=="github" {
+        if config.scope=="all" {return text_join([base,"/repositories?per_page=100"],"");}
+        if config.scope=="organization" {return text_join([base,"/orgs/",owner,"/repos?type=public&per_page=100&page=",n],"");}
+        return text_join([base,"/users/",owner,"/repos?type=owner&per_page=100&page=",n],"");
+    }
+    if config.provider=="gitea" {
+        if config.scope=="all" {return text_join([base,"/repos/search?private=false&is_private=false&sort=id&order=asc&limit=100&page=",n],"");}
+        let prefix=if config.scope=="organization" {"/orgs/"} else {"/users/"};
+        return text_join([base,prefix,owner,"/repos?limit=100&page=",n],"");
+    }
+    let archive=archive_query(config);
+    let options="&pagination=keyset&order_by=id&sort=asc&per_page=100";
+    let mut prefix="";
+    if config.scope=="organization" {prefix=text_join(["/groups/",owner],"");} else if config.scope=="owner" {prefix=text_join(["/users/",owner],"");}
+    let subgroups=if config.scope=="organization" {"&include_subgroups=true&with_shared=false"} else {""};
+    return text_join([base,prefix,"/projects?visibility=public",archive,subgroups,options],"");
+}
+// GitLab expects a nested namespace as one URL segment, e.g. team%2Ftools.
+// Only a validated, locally constructed endpoint may carry that encoded slash.
+fn inventory_url(Forge config, text current, text target) -> result<text> {
+    let gitlab_owner = config.provider == "gitlab" && (config.scope == "organization" || config.scope == "owner");
+    if gitlab_owner && (config.owner == "." || config.owner == "..") {return err("invalid GitLab owner");}
+    if !gitlab_owner || !text_contains(config.owner, "/") {
+        return url.scoped(api_scope(config), current, target);
+    }
+    for part in text_split(config.owner, "/") {
+        if !text.portable_name(part) {return err("invalid nested GitLab owner");}
+    }
+    let endpoint = text_split(external_page(config, 1), "?")[0];
+    let resolved = url.text(url.resolve(url.parse(current)?, target)?);
+    let candidate = text_split(resolved, "?")[0];
+    if text_contains(resolved, "#") || text_join(text_split(candidate, "%2f"), "%2F") != endpoint {
+        return err("continuation leaves the configured GitLab owner endpoint");
+    }
+    return ok(resolved);
+}
+fn public_record(Forge config,json.Value value,text remote) -> result<bool> {
+    let mut visibility=none();
+    if config.provider!="gitlab" {
+        for key in ["private","is_private"] {
+            match json.get(value,key) {some(item) {match json.bool(item) {some(private) {visibility=some(!private);break;} none() {}}} none() {}}
+            if config.provider=="github" {break;}
+        }
+    }
+    match visibility {
+        some(public) {if !public {return ok(false);}}
+        none() {match field_text(value,"visibility","visibility") {some(v) {if text.ascii_lower(v)!="public" {return ok(false);}} none() {return err("cannot verify repository visibility");}}}
+    }
+    if !text.starts_with(remote,"https://") && (!text.starts_with(remote,"http://") || text.starts_with(config.base,"https://")) {return err("invalid or downgraded public clone URL");}
+    let verified=url.scoped(remote,remote,remote)?;
+    return ok(true);
+}

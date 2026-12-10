@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std json;
+use std text;
+use std task;
+
+json struct McpDefinition(text name,text kind,text repository,text path,int line,text signature);
+json struct McpDefinitionResult(text name,option<text> repository,list<McpDefinition> definitions);
+struct McpRankedDefinition(int rank,McpDefinition item);
+json struct McpReference(text repository,text path,int line,text content);
+json struct McpReferences(text symbol,option<text> repository,bool case_sensitive,list<McpReference> references);
+json struct McpSyntaxResult(text query,option<text> repository,option<text> path,list<text> relations,list<McpSyntaxFact> facts,json.Value retrieval_trace);
+json struct McpImplementations(text symbol,option<text> repository,list<McpSyntaxFact> implementations,json.Value retrieval_trace);
+
+fn mcp_symbol_query(json.Value args,text key) -> result<text> {
+    let query=mcp_required_text(args,key)?;
+    if text.byte_len(query)>1024 {return err(text_join([key," is too long; maximum is 1024 bytes"],""));}
+    if text.has_control(query) {return err(text_join([key," cannot contain control characters"],""));}
+    return ok(query);
+}
+fn mcp_symbol_limit(json.Value args,int standard,int cap) -> result<int> {
+    let limit=option_unwrap_or(mcp_optional_int(args,"limit")?,standard);
+    if limit<1 || limit>cap {return err(text_join(["limit must be between 1 and ",int_text(cap)],""));}
+    return ok(limit);
+}
+fn mcp_source_key(text repo,text name,int line) -> text {
+    return text_join([repo,name,mcp_pad(int_text(line),20,true)],"\t");
+}
+fn mcp_ranked_definition_key(McpRankedDefinition row) -> text {
+    let def=row.item;
+    return text_join([int_text(row.rank),def.name,mcp_source_key(def.repository,def.path,def.line)],"\t");
+}
+fn mcp_definition_key(McpDefinition def) -> text {
+    return text_join([text.ascii_lower(def.name),mcp_source_key(def.repository,def.path,def.line)],"\t");
+}
+fn mcp_matching_definitions(list<McpIndexedFile> files,text needle) -> list<McpRankedDefinition> {
+            let mut ranked=list<McpRankedDefinition>();
+            for file in files {
+                for symbol in file.symbols {
+                    let candidate=text.lower(symbol.name);
+                    if !text_contains(candidate,needle) {continue;}
+                    let rank=if candidate==needle {0} else {if text.starts_with(candidate,needle) {1} else {2}};
+                    let def=McpDefinition(symbol.name,symbol.kind,file.repository,file.path,symbol.line,symbol.signature);
+                    push(ranked,McpRankedDefinition(rank,def));
+                }
+            }
+    return ranked;
+}
+fn mcp_find_symbol(McpWorkspace ws,json.Value args,McpRetrievalState state) -> result<json.Value> {
+    mcp_argument_keys(args,["name","repository","limit"])?;
+    let name=mcp_symbol_query(args,"name")?;
+    let repo=mcp_optional_text(args,"repository")?;
+    let limit=mcp_symbol_limit(args,20,50)?;
+    let batch=mcp_adaptive_search(ws,state,name,repo,list<text>(),"hybrid",1,mcp_index_limit(ws.config,"route_repositories",4))?;
+    let needle=text.lower(name);
+    let mut items=list<McpDefinition>();
+    for route in batch.trace.routes {
+        if let some(shard)=task.cache_peek(state.shards,route.repository) {
+            let ranked=mcp_matching_definitions(shard.files,needle);
+            let mut count=0;
+            for hit in sorted_by(ranked,mcp_ranked_definition_key) {
+                push(items,hit.item);count+=1;
+                if count>=limit {break;}
+            }
+        }
+    }
+    let mut seen=map<text,bool>();
+    let mut definitions=list<McpDefinition>();
+    let mut lines=list<text>();
+    for row in sorted_by(items,mcp_definition_key) {
+        let key=text_join([row.name,mcp_source_key(row.repository,row.path,row.line)],"\t");
+        if let some(found)=map_get(seen,key) {continue;}
+        put(seen,key,true);
+        push(definitions,row);
+        push(lines,text_join([int_text(list_len(definitions)),". ",row.kind," ",row.name," at ",row.repository,"/",row.path,":",int_text(row.line),"\n",row.signature],""));
+        if list_len(definitions)>=limit {break;}
+    }
+    if list_len(definitions)==0 {push(lines,text_join(["No indexed definition matched symbol ",text.debug_literal(name),"."],""));}
+    return mcp_success(text_join(lines,"\n\n"),json.value(McpDefinitionResult(name,repo,definitions))?);
+}
+
+fn mcp_relation_names(json.Value args) -> result<list<text>> {
+    let mut names=list<text>();
+    if let some(raw)=json.get(args,"relations") {
+        if json.is_null(raw) {return ok(names);}
+        let values=json.array(raw);
+        if let err(reason)=values {return err("relations must be an array of strings");}
+        let items=values?;
+        if list_len(items)>4 {return err("relations can contain at most 4 values");}
+        for value in items {
+            let name=option_unwrap_or(json.text(value),"");
+            if text.trim(name)=="" {return err("relations entries must be non-empty strings");}
+            mcp_label(name)?;
+            if !cli_one_of(name,names) {push(names,name);}
+        }
+    }
+    for relation in names {
+        if !cli_one_of(relation,["definition","call","implementation","import"]) {return err("relations may contain definition, call, implementation, or import");}
+    }
+    return ok(names);
+}
+fn mcp_syntax_key(McpSyntaxFact fact) -> text {
+    return text_join([mcp_source_key(fact.repository,fact.path,fact.start_line),fact.relation],"\t");
+}
+fn mcp_syntax_search(McpWorkspace ws,json.Value args,McpRetrievalState state,bool implementations) -> result<json.Value> {
+    let key=if implementations {"symbol"} else {"query"};
+    if implementations {mcp_argument_keys(args,["symbol","repository","limit"])?;}
+    else {mcp_argument_keys(args,["query","repository","path","relations","limit"])?;}
+    let query=mcp_symbol_query(args,key)?;
+    let repo=mcp_optional_text(args,"repository")?;
+    let path_filter=mcp_optional_text(args,"path")?;
+    if let some(file)=path_filter {mcp_relative_path(file)?;}
+    let relations=mcp_relation_names(args)?;
+    let limit=if implementations {mcp_symbol_limit(args,20,100)?} else {mcp_symbol_limit(args,100,500)?};
+    let mut route_limit=mcp_index_limit(ws.config,"route_repositories",4);
+    if implementations && route_limit<8 {route_limit=8;}
+    let batch=mcp_adaptive_search(ws,state,query,repo,list<text>(),"hybrid",1,route_limit)?;
+    let needle=text.ascii_lower(query);
+    let mut matches=list<McpSyntaxFact>();
+    for route in batch.trace.routes {
+        if let some(shard)=task.cache_peek(state.shards,route.repository) {
+            for file in shard.files {
+                if let some(prefix)=path_filter {if !text.starts_with(file.path,prefix) {continue;}}
+                for fact in file.syntax {
+                    if implementations && fact.relation!="implementation" {continue;}
+                    if list_len(relations)>0 && !cli_one_of(fact.relation,relations) {continue;}
+                    let target=option_unwrap_or(fact.target,"");
+                    if text_contains(text.ascii_lower(fact.name),needle) || text_contains(text.ascii_lower(target),needle) || (!implementations && text_contains(text.ascii_lower(fact.signature),needle)) {push(matches,fact);}
+                }
+            }
+        }
+    }
+    let mut facts=list<McpSyntaxFact>();
+    let mut lines=list<text>();
+    for fact in sorted_by(matches,mcp_syntax_key) {
+        push(facts,fact);
+        let location=text_join([fact.repository,"/",fact.path,":",int_text(fact.start_line)],"");
+        if implementations {
+            push(lines,text_join(["- ",fact.name," implements ",option_unwrap_or(fact.target,"inherent methods")," at ",location],""));
+        } else {
+            let suffix=if let some(target)=fact.target {text_join([" -> ",target],"")} else {""};
+            push(lines,text_join(["- ",fact.language," ",fact.relation," ",fact.name," at ",location,suffix],""));
+        }
+        if list_len(facts)>=limit {break;}
+    }
+    if list_len(facts)==0 {push(lines,text_join([if implementations {"No parser-backed implementations matched "} else {"No parser-backed syntax facts matched "},text.debug_literal(query),"."],""));}
+    let trace=json.value(batch.trace)?;
+    if implementations {return mcp_success(text_join(lines,"\n"),json.value(McpImplementations(query,repo,facts,trace))?);}
+    return mcp_success(text_join(lines,"\n"),json.value(McpSyntaxResult(query,repo,path_filter,relations,facts,trace))?);
+}
+
+fn mcp_reference_key(McpReference row) -> text {return mcp_source_key(row.repository,row.path,row.line);}
+fn mcp_index_references(McpWorkspace ws,list<McpIndexedFile> files,text symbol,option<text> repository,bool exact,int limit) -> result<list<McpReference>> {
+    let candidates=if limit*8>300 {300} else {limit*8};
+    let needle=if exact {symbol} else {text.lower(symbol)};
+    let already_redacted=mcp_redaction_enabled(ws)?;
+    let mut refs=list<McpReference>();
+    let mut seen=map<text,bool>();
+    let ranks=mcp_rank(ws,files,symbol,repository,list<text>(),"hybrid",candidates)?;
+    let mut count=0;
+    for hit in mcp_show_ranks(ws,ranks.hits,1.0f64) {
+        let excerpt=if already_redacted {hit.content} else {mcp_sanitize(hit.content).content};
+        for raw in text_split(excerpt,"\n") {
+            if let ok(pair)=text.split_once(raw," | ") {
+                let value=if exact {pair[1]} else {text.lower(pair[1])};
+                if !text_contains(value,needle) {continue;}
+                if let some(line)=text.parse_u64(text.trim(pair[0])) {
+                    let row=McpReference(hit.repository,hit.path,line,text.truncate_utf8(pair[1],1000));
+                    let key=mcp_reference_key(row);
+                    if let some(used)=map_get(seen,key) {continue;}
+                    put(seen,key,true);push(refs,row);count+=1;
+                    if count==limit {break;}
+                }
+            }
+        }
+        if count==limit {break;}
+    }
+    return ok(refs);
+}
+fn mcp_find_references(McpWorkspace ws,json.Value args,McpRetrievalState state) -> result<json.Value> {
+    mcp_argument_keys(args,["symbol","repository","case_sensitive","limit"])?;
+    let symbol=mcp_symbol_query(args,"symbol")?;
+    let repo=mcp_optional_text(args,"repository")?;
+    let mut exact=true;
+    if let some(field)=json.get(args,"case_sensitive") {
+        if !json.is_null(field) {exact=mcp_flag(args,"case_sensitive",true)?;}
+    }
+    let limit=mcp_symbol_limit(args,20,50)?;
+    let batch=mcp_adaptive_search(ws,state,symbol,repo,list<text>(),"lexical",1,mcp_index_limit(ws.config,"route_repositories",4))?;
+    let mut refs=list<McpReference>();
+    for route in batch.trace.routes {
+        if let some(shard)=task.cache_peek(state.shards,route.repository) {
+            for row in mcp_index_references(ws,shard.files,symbol,some(route.repository),exact,limit)? {push(refs,row);}
+        }
+    }
+    let mut selected=list<McpReference>();
+    let mut lines=list<text>();
+    for row in sorted_by(refs,mcp_reference_key) {
+        push(selected,row);
+        push(lines,text_join([int_text(list_len(selected)),". ",row.repository,"/",row.path,":",int_text(row.line),"\n",row.content],""));
+        if list_len(selected)==limit {break;}
+    }
+    if list_len(selected)==0 {push(lines,text_join(["No indexed references matched ",text.debug_literal(symbol),"."],""));}
+    return mcp_success(text_join(lines,"\n\n"),json.value(McpReferences(symbol,repo,exact,selected))?);
+}

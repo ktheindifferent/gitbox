@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std fs;
+use std git;
+use std json;
+use std process;
+use std text;
+
+json struct McpDoctorSecurity(bool secret_redaction,bool prompt_injection_scan,bool local_only,bool repository_code_execution);
+json struct McpDoctorReport(bool healthy,text server_version,text protocol_version,path target,int repositories,int artifact_sources,bool daemon_running,bool registered_with_codex,option<text> git_version, option<text> codex_version,McpIndexStatus cache,McpTop metrics,list<text> syntax_languages,McpDoctorSecurity security,list<text> warnings,list<text> advisories);
+
+fn mcp_external_stdout(text exe,list<text> args) -> option<text> {
+    if let ok(output)=process.capture_command(path(exe),args) {
+        if output.success {return some(text.trim(output.stdout));}
+    }
+    return none();
+}
+fn mcp_report_lines(text title,list<text> messages) -> text {
+    if list_len(messages)==0 {return text_join([title,": none"],"");}
+    return text_join([title,":\n- ",text_join(messages,"\n- ")],"");
+}
+fn mcp_doctor_report(McpWorkspace ws,bool as_json) -> result<int> {
+    let cache=(mcp_build_index(ws,mcp_index_cache_path(ws)?,false,false)?).status;
+    let metrics=mcp_top_snapshot(ws)?;
+    let mut git_version: option<text> = none();
+    if let ok(version)=git.engine_version(sdk_path()) {git_version=some(version);}
+    let codex_version=mcp_external_stdout("codex",["--version"]);
+    let mut registered=false;
+    if let some(raw)=mcp_external_stdout("codex",["mcp","list","--json"]) {
+        if let ok(entries)=json.parse(raw) {
+            if let ok(items)=json.array(entries) {
+                for entry in items {if text_contains(json.encode(entry),fs.display(ws.target)) {registered=true;break;}}
+            }
+        }
+    }
+    let mut artifact=0;
+    for repo in ws.repositories {if repo.artifact {artifact+=1;}}
+    let git_count=list_len(ws.repositories)-artifact;
+    let mut warnings=list<text>();
+    let mut advisories=list<text>();
+    if !metrics.daemon_running {push(warnings,"shared daemon is not running; the next bridge will start it");}
+    if !registered {push(warnings,"no Codex MCP registration was found for this target");}
+    if cache.changed_or_new_files>0 || cache.deleted_files>0 {push(warnings,"persistent index has local changes pending an incremental refresh");}
+    if cache.budget_limited_files>0 {push(advisories,text_join([int_text(cache.budget_limited_files)," files are limited in the global index; adaptive shards recover repository detail"],""));}
+    let healthy=list_len(warnings)==0;
+    let flags=mcp_member(ws.config,"security",json.parse("{}")?);
+    let security=McpDoctorSecurity(mcp_flag(flags,"redact_secrets",true)?,mcp_flag(flags,"scan_prompt_injection",true)?,true,false);
+    let report=McpDoctorReport(healthy,"0.1.0","2025-11-25",ws.target,git_count,artifact,metrics.daemon_running,registered,git_version,codex_version,cache,metrics,["rust","python","javascript","typescript","tsx","go","java","c","cpp"],security,warnings,advisories);
+    if as_json {print(json.encode_record_pretty(json.value(report)?)?);}
+    else {
+        print(text_join(["Gitbox MCP doctor: ",if healthy {"healthy"} else {"attention recommended"},"\nRepositories: ",int_text(git_count)," Git + ",int_text(artifact)," artifact source(s)\nDaemon: ",if metrics.daemon_running {"running"} else {"stopped"},"\nCodex registration: ",if registered {"found"} else {"not found"},"\nCache: ",int_text(cache.current_files)," current files, ",int_text(cache.changed_or_new_files)," changed/new, ",int_text(cache.deleted_files)," deleted, ",int_text(cache.budget_limited_files)," budget-limited\n",mcp_report_lines("Warnings",warnings),"\n",mcp_report_lines("Advisories",advisories)],""));
+    }
+    return ok(0);
+}

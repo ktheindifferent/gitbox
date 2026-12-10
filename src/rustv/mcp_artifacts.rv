@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std json;
+use std text;
+
+struct McpRankExact(int score,McpExactFact fact);
+struct McpRankEvidence(int score,McpEngineeringFact fact);
+json struct McpExactReport(text query,option<text> repository,option<text> source,option<text> kind,list<json.Value> results,list<text> supported_sources,bool network_used);
+json struct McpEvidenceReport(text query,option<text> repository,option<text> category,option<text> severity,option<text> status,list<json.Value> results,list<text> supported);
+fn mcp_fact_score(list<text> terms,list<text> values) -> int {
+    let haystack=text.ascii_lower(text_join(values," "));let mut score=0;
+    for term in terms {if text_contains(haystack,term) {score+=1;}}
+    return score;
+}
+fn mcp_filter_text(option<text> filter,option<text> value) -> bool {
+    if let some(needle)=filter {if let some(v)=value {return text.ascii_lower(needle)==text.ascii_lower(v);}return false;}
+    return true;
+}
+fn mcp_exact_key(McpRankExact item) -> text {
+    let row=item.fact;
+    return text_join([mcp_pad(int_text(18446744073709551615-item.score),20,true),mcp_source_key(row.repository,row.path,row.line)],"\t");
+}
+fn mcp_evidence_key(McpRankEvidence item) -> text {
+    let row=item.fact;
+    return text_join([mcp_pad(int_text(18446744073709551615-item.score),20,true),row.category,row.repository,row.path],"\t");
+}
+fn mcp_select_exact(McpWorkspace ws,McpRetrievalState state,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,["query","repository","source","kind","limit"])?;
+    let query=mcp_symbol_query(args,"query")?;
+    let repo=mcp_optional_text(args,"repository")?;
+    let source=mcp_optional_text(args,"source")?;let kind=mcp_optional_text(args,"kind")?;
+    let limit=mcp_symbol_limit(args,50,500)?;
+    if let some(name)=repo {let exists=mcp_repo(ws,name)?;}
+    let terms=mcp_terms(query,24);
+    let index=mcp_global_index(ws,state)?;
+    let mut ranked=list<McpRankExact>();
+    for file in index.files {
+        if let some(name)=repo {if file.repository!=name {continue;}}
+        for fact in file.exact_facts {
+            if !mcp_filter_text(source,some(fact.source)) || !mcp_filter_text(kind,some(fact.kind)) {continue;}
+            let score=mcp_fact_score(terms,[fact.source,fact.kind,fact.symbol,option_unwrap_or(fact.target,""),fact.detail]);
+            if score>0 {push(ranked,McpRankExact(score,fact));}
+        }
+    }
+    let mut lines=list<text>();let mut results=list<json.Value>();
+    for item in sorted_by(ranked,mcp_exact_key) {
+        let fact=item.fact;
+        let suffix=if let some(target)=fact.target {text_join([" -> ",target],"")} else {""};
+        push(lines,text_join(["- ",fact.source," ",fact.kind," ",fact.symbol," at ",mcp_fact_citation(fact.repository,fact.path,fact.line),suffix],""));
+        push(results,mcp_exact_json(fact)?);if list_len(results)==limit {break;}
+    }
+    if list_len(results)==0 {push(lines,text_join(["No SCIP, LSIF, compile database, or rustdoc index facts matched ",text.debug_literal(query),"."],""));}
+    return mcp_success(text_join(lines,"\n"),json.value(McpExactReport(query,repo,source,kind,results,["scip-protobuf/json","lsif-json/jsonl","compile_commands.json","rustdoc-json"],false))?);
+}
+fn mcp_select_engineering(McpWorkspace ws,McpRetrievalState state,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,["query","repository","category","severity","status","limit"])?;
+    let query=option_unwrap_or(mcp_optional_text(args,"query")?,"");
+    if query!="" {let checked=mcp_symbol_query(args,"query")?;}
+    let repo=mcp_optional_text(args,"repository")?;
+    let category=mcp_optional_text(args,"category")?;let severity=mcp_optional_text(args,"severity")?;let status=mcp_optional_text(args,"status")?;
+    let limit=mcp_symbol_limit(args,100,1000)?;
+    if let some(name)=repo {let checked=mcp_repo(ws,name)?;}
+    let terms=mcp_terms(query,24);
+    let index=mcp_global_index(ws,state)?;
+    let mut ranked=list<McpRankEvidence>();
+    for file in index.files {
+        if let some(name)=repo {if file.repository!=name {continue;}}
+        for fact in file.engineering_facts {
+            if !mcp_filter_text(category,some(fact.category)) || !mcp_filter_text(severity,fact.severity) || !mcp_filter_text(status,fact.status) {continue;}
+            let score=if list_len(terms)==0 {1} else {mcp_fact_score(terms,[fact.source,fact.category,fact.name,fact.message,option_unwrap_or(fact.target_path,"")])};
+            if score>0 {push(ranked,McpRankEvidence(score,fact));}
+        }
+    }
+    let mut lines=list<text>();let mut results=list<json.Value>();
+    for item in sorted_by(ranked,mcp_evidence_key) {
+        let fact=item.fact;
+        push(lines,text_join(["- [",fact.category,"] ",fact.name,": ",fact.message," at ",mcp_fact_citation(fact.repository,fact.path,fact.line)],""));
+        push(results,mcp_engineering_json(fact)?);if list_len(results)==limit {break;}
+    }
+    if list_len(results)==0 {push(lines,"No indexed engineering artifact facts matched the filters.");}
+    return mcp_success(text_join(lines,"\n"),json.value(McpEvidenceReport(query,repo,category,severity,status,results,["SARIF","JUnit","LCOV","CODEOWNERS","CycloneDX","SPDX","compiler diagnostics","lockfiles","CI definitions"]))?);
+}

@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std json;
+use std text;
+
+// Shared CLI contract from Gitbox ff387de, src/app.rs::usage.
+fn cli_usage() -> text {
+    return text_join([
+        "usage: gitbox [sync] <directory> [options]",
+        "       gitbox sync <github|gitlab|gitea> --external --all <site-url> <directory> [options]",
+        "       gitbox sync <github|gitlab|gitea> --external --owner NAME <site-url> <directory> [options]",
+        "       gitbox list [options]",
+        "       gitbox doctor [options]",
+        "       gitbox init [--config PATH]",
+        "       gitbox donate",
+        "       gitbox config path [--config PATH]",
+        "       gitbox config init [--config PATH]",
+        "       gitbox credential store|get|delete NAME [--config PATH]",
+        "       gitbox credential list [--config PATH]",
+        "       gitbox credential import [--config PATH]",
+        "       gitbox service install <directory> [sync options]",
+        "       gitbox service remove|status [--config PATH]",
+        "       gitbox mcp <target> [--name NAME] [--scope user|project] [--force]",
+        "       gitbox mcp init|index|status|watch|eval ...",
+        "",
+        "Commands:",
+        "  sync <directory>          Clone missing repositories and update existing ones",
+        "  sync PROVIDER --external  Sync public repositories from a GitHub, GitLab, or Gitea site",
+        "  list                      Print repositories visible to the configured token",
+        "  doctor                    Check local tools, token, and provider API access",
+        "  init                      Prompt for a source and write a config file",
+        "  donate                    Print optional donation information",
+        "  config path               Print the config file path gitbox will use",
+        "  config init               Create a starter config at the default or selected path",
+        "  credential store NAME     Store a secret in Gitbox's encrypted credential store",
+        "  credential get NAME       Print a stored secret for token_command use",
+        "  credential list           List stored credential names",
+        "  credential delete NAME    Delete a stored credential",
+        "  credential import         Import detected gh tokens, env tokens, and SSH keys",
+        "  service install <dir>     Install a user background sync timer",
+        "  service remove            Remove the user background sync timer",
+        "  service status            Show user background sync timer status",
+        "  mcp <target>              Register local multi-repository context with Codex",
+        "",
+        "Shorthand:",
+        "  gitbox <directory>        Same as gitbox sync <directory>",
+        "",
+        "Options:",
+        "  --provider github|gitea|gitlab",
+        "                             Repository host API flavor (default: github)",
+        "  --api-url URL             API base URL",
+        "                             GitHub default: https://api.github.com",
+        "                             GitLab default: https://gitlab.com/api/v4",
+        "                             Gitea requires the site URL",
+        "  --token-env NAME          Env var containing API token",
+        "                             Defaults: GITHUB_TOKEN, GITEA_TOKEN, or GITLAB_TOKEN",
+        "  --token-command COMMAND   Command that prints an API token; config files can store this",
+        "  --external                Discover only public repositories on the selected site",
+        "                             GitHub/GitLab may use an API token; clones remain anonymous",
+        "  --all                     With --external, sync all public repositories",
+        "  --owner NAME              With --external, sync one user or organization",
+        "  --config PATH             Read one or more [source NAME] blocks from a config file",
+        "  --no-default-config       Do not implicitly load the OS-default config file",
+        "  --https                   Clone/pull using HTTPS clone URLs instead of SSH",
+        "  --include-archived        Sync archived repositories too",
+        "  --lfs                     Run git lfs pull after clone/update",
+        "  --archive                 Write each synced repository to .gitbox/archives as .tar.zst",
+        "  --parquet                 Write per-repository LLM code records to .gitbox/parquet",
+        "  --parquet-shard           Combine records into approximately 512 MiB Parquet parts",
+        "  --compress                Lossy low-value-artifact filtering for archive/Parquet exports",
+        "  --extract-documents       Extract supported document text into Parquet records",
+        "  --extract-binaries        Add bounded high-value binary synopses to Parquet records",
+        "  --delete-after-export     Delete checkout only after all requested exports verify",
+        "  --dry-run                 Print clone/pull actions without running them",
+        "  --prune-local             Report local repositories missing from the provider",
+        "  --confirm-prune           Remove --prune-local candidates instead of reporting only",
+        "  --backup-remote-template URL",
+        "                             Push each synced repo to a backup URL template",
+        "                             Placeholders: {owner}, {repo}, {full_name}",
+        "  --include-owner PATTERN   Only include matching owners; repeatable, supports *",
+        "  --exclude-owner PATTERN   Exclude matching owners; repeatable, supports *",
+        "  --include-repo PATTERN    Only include matching repos or owner/repo paths; repeatable, supports *",
+        "  --exclude-repo PATTERN    Exclude matching repos or owner/repo paths; repeatable, supports *",
+        "  --fork true|false         Include only forks or only source repositories",
+        "  --min-stars N             Require at least N provider stars",
+        "  --min-contributors N      Require at least N provider-reported commit contributors",
+        "                             Unsupported for Gitea (collaborators are not contributors)",
+        "  --language NAME           Require any detected language; repeatable values are ORed",
+        "  --license SPDX            Require a detected SPDX license; repeatable values are ORed",
+        "  --filter-dangerous-repos  Exclude repositories flagged by the Parquet safety policy",
+        "                             Requires --parquet",
+        "  --skip-bytes-less-than N  Skip Parquet exports smaller than N decimal source bytes",
+        "                             Requires --parquet; 0 disables the threshold",
+        "  --json                    Print machine-readable output for list and sync",
+    ], "\n");
+}
+
+fn sdk_usage() -> text {
+    return text_join([
+        "RustV SDK commands (gitbox --help lists shared Gitbox commands and options):",
+        "  gitbox desktop --session NEW_DIRECTORY | --framebuffer DEVICE [--keyboard DEVICE] [--pointer DEVICE] | --snapshot FILE",
+        "  gitbox service start [--config FILE]",
+        "  gitbox snapshot REPOSITORY OUTPUT PREFIX [--compress]",
+        "  gitbox dataset REPOSITORY OUTPUT API_URL PROVIDER SOURCE_NAME REPO_PATH METADATA_JSON_FILE [--compress] [--extract-documents] [--extract-binaries]",
+        "  gitbox identity PARQUET_FILE",
+        "  gitbox extract SDK DOCUMENT",
+        "  Account option: --git-credential-origin https://HOST",
+        "  gitbox credential import [--config FILE] [--legacy] [--ssh-key FILE] [--github-token-stdin]",
+        "  Import process-supplied forge tokens, a selected SSH key, or an upstream encrypted store."
+    ], "\n");
+}
+
+fn cli_one_of(text value, list<text> choices) -> bool {
+    for choice in choices {if choice == value {return true;}}
+    return false;
+}
+
+fn cli_value_option(text flag) -> bool {
+    return cli_one_of(flag, [
+        "--provider", "--api-url", "--config", "--token-env", "--token-command", "--owner",
+        "--backup-remote-template", "--include-owner", "--exclude-owner", "--include-repo", "--exclude-repo",
+        "--fork", "--min-stars", "--min-contributors", "--language", "--license", "--skip-bytes-less-than",
+        "--git-credential-origin"
+    ]);
+}
+
+fn cli_seen(map<text,bool> flags, text flag) -> bool {
+    match map_get(flags, flag) {some(found) {return found;} none() {return false;}}
+}
+
+fn cli_switch(text flag) -> bool {
+    return cli_one_of(flag, [
+        "--https", "--include-archived", "--lfs", "--archive", "--parquet", "--parquet-shard", "--compress",
+        "--extract-documents", "--extract-binaries", "--delete-after-export", "--dry-run",
+        "--external", "--all", "--prune-local", "--confirm-prune", "--json", "--no-default-config",
+        "--filter-dangerous-repos"
+    ]);
+}
+
+fn cli_error_with_usage(text message) -> text {return text_join([message, cli_usage()], "\n\n");}
+
+fn cli_required_value(list<path> raw, int index, text label) -> result<path> {
+    if index == list_len(raw) {return err(cli_error_with_usage(text_join([label, "requires a value"], " ")));}
+    return ok(raw[index]);
+}
+
+fn cli_validate_value(text flag, text value) -> result<bool> {
+    if flag == "--provider" && !cli_one_of(value, ["github", "gitlab", "gitea"]) {
+        return err(cli_error_with_usage(text_join(["unknown provider", json.encode_record(value)?], " ")));
+    }
+    if flag == "--owner" && text.starts_with(value, "-") {return err("--owner requires an owner name");}
+    if flag == "--fork" {
+        match setting_bool(text.ascii_lower(value)) {
+            ok(parsed) {}
+            err(reason) {return err("--fork requires true or false");}
+        }
+    }
+    if cli_one_of(flag, ["--min-stars", "--min-contributors", "--skip-bytes-less-than"]) {
+        match parse_int(value) {
+            ok(parsed) {}
+            err(reason) {return err(text_join([flag, "requires a non-negative integer"], " "));}
+        }
+    }
+    if (flag == "--language" || flag == "--license") && (text.trim(value) == "" || text.starts_with(text.trim(value), "-")) {
+        return err(text_join([flag, "requires a non-empty value"], " "));
+    }
+    return ok(true);
+}
+
+// Consume options, actions and their operands in order. Only a help token in an
+// option slot is a help request. A path or name can literally be "--help".
+fn standard_cli_arguments(list<path> raw) -> result<list<path>> {
+    let mut command = "sync";
+    let mut action = "";
+    let mut operand = list<path>();
+    let mut positionals = list<path>();
+    let mut options = list<path>();
+    let mut seen = map<text,bool>();
+    let mut config = list<path>();
+    let mut external_owner = "";
+    let mut external_provider = "";
+    let mut i = 0;
+    let count = list_len(raw);
+    if count >= 3 && path_text(raw[0])? == "sync" {
+        let provider = path_text(raw[1])?;
+        if cli_one_of(provider, ["github", "gitlab", "gitea"]) {
+            for arg in raw {if path_text(arg)? == "--external" {external_provider = provider; break;}}
+        }
+    }
+    while i < count {
+        let token = path_text(raw[i])?;
+        i += 1;
+        if i == 2 && external_provider != "" {continue;}
+        if token == "-h" || token == "--help" {return ok([path("--help")]);}
+        let command_slot = list_len(positionals) == 0 || external_provider != "";
+        if command_slot && cli_one_of(token, ["sync", "list", "doctor", "init", "donate", "config", "service", "credential"]) {
+            command = token;
+            action = "";
+            operand = list<path>();
+            if cli_one_of(command, ["config", "service", "credential"]) {
+                action = path_text(cli_required_value(raw, i, command)?)?;
+                i += 1;
+                let valid = command == "config" && cli_one_of(action, ["path", "init"]) ||
+                    command == "service" && cli_one_of(action, ["install", "remove", "uninstall", "status", "start"]) ||
+                    command == "credential" && cli_one_of(action, ["store", "get", "list", "delete", "import"]);
+                if !valid {
+                    let label = text_join(["unknown", command, "command", json.encode_record(action)?], " ");
+                    return err(cli_error_with_usage(label));
+                }
+                if command == "service" && action == "install" {
+                    push(positionals, cli_required_value(raw, i, "service install")?);
+                    i += 1;
+                }
+                if command == "credential" && cli_one_of(action, ["store", "get", "delete"]) {
+                    push(operand, cli_required_value(raw, i, "credential name")?);
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if text.starts_with(token, "-") {
+            if command=="credential" && action=="import" && cli_one_of(token,["--legacy","--ssh-key","--github-token-stdin"]) {
+                push(operand,path(token));
+                if token=="--ssh-key" {push(operand,cli_required_value(raw,i,token)?);i+=1;}
+                continue;
+            }
+            let takes_value = cli_value_option(token);
+            if !takes_value && !cli_switch(token) {
+                return err(cli_error_with_usage(text_join(["unknown option", token], " ")));
+            }
+            if external_provider != "" && token == "--provider" {
+                return err("external sync takes the provider as a positional argument; do not use --provider");
+            }
+            if cli_one_of(token, ["--owner", "--fork", "--min-stars", "--min-contributors"]) {
+                match map_get(seen,token) {
+                    some(previous) {return err(text_join([token, "may only be specified once"], " "));}
+                    none() {}
+                }
+            }
+            put(seen, token, true);
+            if takes_value {
+                let value = cli_required_value(raw, i, token)?;
+                i += 1;
+                let valid = cli_validate_value(token, path_text(value)?)?;
+                if token == "--config" {config = [path("--config"), value]; continue;}
+                if token == "--owner" {external_owner = path_text(value)?; continue;}
+                push(options, path(token));
+                push(options, value);
+            } else if token != "--external" && token != "--all" {push(options, path(token));}
+            continue;
+        }
+        if list_len(positionals) > 0 && external_provider == "" {
+            return err(cli_error_with_usage(text_join(["unexpected extra argument", json.encode_record(token)?], " ")));
+        }
+        push(positionals, raw[i-1]);
+    }
+
+    let mut result_args = [path(command)];
+    if action != "" {push(result_args, path(action));}
+    for arg in operand {push(result_args, arg);}
+    if external_provider != "" {
+        if !cli_seen(seen, "--external") {return err("external provider syntax requires --external");}
+        if list_len(config) > 0 {return err("--external cannot be combined with --config");}
+        if cli_seen(seen, "--api-url") {return err("external sync takes the site URL as a positional argument; do not use --api-url");}
+        if external_provider == "gitea" && (cli_seen(seen, "--token-env") || cli_seen(seen, "--token-command")) {
+            return err("external Gitea sync is public and anonymous; token options are not accepted");
+        }
+        let all = cli_seen(seen, "--all");
+        let owner = cli_seen(seen, "--owner");
+        if all == owner {return err("external sync requires exactly one of --all or --owner NAME");}
+        if list_len(positionals) != 2 {return err(cli_error_with_usage("external sync requires a site URL and destination directory"));}
+        push(result_args, path(external_provider));
+        push(result_args, path("--external"));
+        if all {push(result_args, path("--all"));}
+        else {
+            if text.trim(external_owner) == "" {return err("--owner requires a non-empty owner name");}
+            push(result_args, path("--owner"));
+            push(result_args, path(external_owner));
+        }
+    } else {
+        if cli_seen(seen, "--external") || cli_seen(seen, "--all") || cli_seen(seen, "--owner") {
+            return err(cli_error_with_usage("--external, --all, and --owner require: gitbox sync <github|gitlab|gitea> --external ..."));
+        }
+        let needs_directory = command == "sync" || command == "service" && action == "install";
+        if needs_directory && list_len(positionals) == 0 {return err(cli_usage());}
+        if !needs_directory && list_len(positionals) > 0 {
+            let mut label = text_join([command, action], "");
+            if command == "service" && action == "uninstall" {label = "serviceremove";}
+            // Upstream uses the enum variant's spelling in this diagnostic.
+            let names = ["List", "Doctor", "Init", "Donate", "ConfigPath", "ConfigInit", "CredentialStore", "CredentialGet", "CredentialList", "CredentialDelete", "CredentialImport", "ServiceRemove", "ServiceStatus", "ServiceStart"];
+            for name in names {if text.ascii_lower(name) == label {label = name; break;}}
+            return err(cli_error_with_usage(text_join([label, "does not take a directory argument"], " ")));
+        }
+    }
+    if list_len(options) > 0 {
+        if command == "init" || command == "config" || command == "donate" {return err("init, donate, and config commands only accept --config PATH");}
+        if command == "credential" {return err("credential commands only accept --config PATH");}
+        if command == "service" && action != "install" {return err("service remove/status only accept --config PATH");}
+    }
+    for arg in positionals {push(result_args, arg);}
+    for arg in options {push(result_args, arg);}
+    for arg in config {push(result_args, arg);}
+    return ok(result_args);
+}

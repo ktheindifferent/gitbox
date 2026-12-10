@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Structural chunk retrieval and distributional semantic expansion from Gitbox ff387de.
+use std math;
+use std json;
+use std encoding;
+use std text;
+
+
+json struct McpExpansion(text term,f32 confidence);
+struct McpTermCount(text term,int count);
+struct McpRankHit(text repository,text path,int start_line,int end_line,f64 score,f64 lexical_score,f64 semantic_score,text chunk_kind,option<text> symbol,list<text> prompt_injection_rules,text content,int redactions);
+struct McpRanking(list<McpRankHit> hits,list<McpExpansion> expansions);
+struct McpBoundary(text kind,option<text> symbol);
+
+fn mcp_tokenize(text source) -> list<text> {
+    let mut tokens=list<text>();
+    for token in text.identifier_words(source) {
+        let size=text.byte_len(token);
+        if size<2 || size>64 || text.ascii_digits(token) || mcp_opaque_token(token) {continue;}
+        if !cli_one_of(token,["the","and","for","from","that","this","with","into","when","where","what","which","how","why","are","was","were","has","have","had","does","use","using","used","can","could","should","would","return","true","false","none","some","self"]) {push(tokens,token);}
+    }
+    return tokens;
+}
+fn mcp_terms(text source,int limit) -> list<text> {
+    let mut result_list=list<text>();
+    for token in mcp_tokenize(source) {
+        if list_len(result_list)>=limit {break;}
+        if !cli_one_of(token,result_list) {push(result_list,token);}
+    }
+    return result_list;
+}
+fn mcp_concepts(text token) -> list<text> {
+    if cli_one_of(token,["auth","authentication","login"]) {return ["identity","session","token","credential"];}
+    if cli_one_of(token,["database","db","storage"]) {return ["query","repository","persistence","sql"];}
+    if cli_one_of(token,["http","api","endpoint"]) {return ["request","response","route","client","server"];}
+    if cli_one_of(token,["error","failure"]) {return ["exception","result","retry","diagnostic"];}
+    if token=="cache" {return ["memoize","index","freshness","invalidate"];}
+    if cli_one_of(token,["queue","event"]) {return ["message","consumer","producer","handler"];}
+    if cli_one_of(token,["config","configuration"]) {return ["setting","option","environment"];}
+    if cli_one_of(token,["test","testing"]) {return ["spec","fixture","assert","mock"];}
+    return list<text>();
+}
+fn mcp_semantic_tokens(text source) -> list<text> {
+    let original=mcp_tokenize(source);
+    let mut tokens=list<text>();
+    for token in original {
+        if list_len(tokens)==4096 {return tokens;}
+        push(tokens,token);
+    }
+    for token in original {
+        for suffix in ["ing","tion","ed","s"] {
+            if let some(stem)=text.strip_suffix(token,suffix) {
+                if text.byte_len(stem)>=3 && list_len(tokens)<4096 {push(tokens,stem);}
+                break;
+            }
+        }
+        for related in mcp_concepts(token) {if list_len(tokens)==4096 {return tokens;} push(tokens,related);}
+        if list_len(tokens)==4096 {break;}
+    }
+    return tokens;
+}
+fn mcp_normalize_vector(map<int,f32> values) -> map<int,f32> {
+    let mut norm=0.0;
+    let mut output=map<int,f32>();
+    for bucket in map_keys(values) {let x=option_unwrap_or(map_get(values,bucket),0.0);norm+=x*x;}
+    norm=sqrt(norm);
+    if norm<0.00000011920928955 {norm=0.00000011920928955;}
+    for bucket in map_keys(values) {put(output,bucket,option_unwrap_or(map_get(values,bucket),0.0)/norm);}
+    return output;
+}
+fn mcp_features(text source) -> map<int,f32> {
+    let mut vector=map<int,f32>();
+    let mut cached=map<text,list<int>>();
+    for token in mcp_semantic_tokens(source) {
+        let mut buckets=option_unwrap_or(map_get(cached,token),list<int>());
+        if list_len(buckets)==0 {
+            push(buckets,encoding.sha1_bucket(text_join(["w:",token],""),1024));
+            let grams=text.char_windows(token,3,24);
+            if list_len(grams)>=2 {for gram in grams {push(buckets,encoding.sha1_bucket(text_join(["g:",gram],""),1024));}}
+            put(cached,token,buckets);
+        }
+        let mut weight=1.0;
+        for bucket in buckets {put(vector,bucket,option_unwrap_or(map_get(vector,bucket),0.0)+weight);weight=0.22;}
+    }
+    return mcp_normalize_vector(vector);
+}
+fn mcp_make_chunk(text repo,text path_name,list<text> lines,int start,int end,McpBoundary boundary,list<text> risk) -> option<McpIndexChunk> {
+    let mut excerpt=list<text>();
+    let mut line=start;
+    while line<end {
+        push(excerpt,option_unwrap_or(text.strip_suffix(lines[line],"\r"),lines[line]));
+        line+=1;
+    }
+    let safe=mcp_cache_safe(text.truncate_utf8(text_join(excerpt,"\n"),65536));
+    let mut freq=map<text,int>();
+    let mut count=0;
+    for term in mcp_tokenize(safe) {
+        let n=option_unwrap_or(map_get(freq,term),0);
+        if n<65535 {put(freq,term,n+1);count+=1;}
+    }
+    for term in mcp_tokenize(path_name) {
+        let n=option_unwrap_or(map_get(freq,term),0)+8;
+        put(freq,term,if n<65535 {n} else {65535});
+    }
+    for term in mcp_tokenize(repo) {
+        let n=option_unwrap_or(map_get(freq,term),0)+4;
+        put(freq,term,if n<65535 {n} else {65535});
+    }
+    if list_len(map_keys(freq))==0 {return none();}
+    let features=mcp_features(text_join([repo," ",path_name,"\n",safe],""));
+    return some(McpIndexChunk(start+1,end,if count==0 {1} else {count},freq,features,boundary.kind,boundary.symbol,risk));
+}
+fn mcp_rank_symbol_name(McpIndexSymbol symbol) -> text {return symbol.name;}
+fn mcp_chunk_boundaries(list<McpIndexSymbol> symbols,list<text> lines) -> map<int,McpBoundary> {
+    let mut bounds=map<int,McpBoundary>();
+    for symbol in sorted_by(symbols,mcp_rank_symbol_name) {
+        if let none()=map_get(bounds,symbol.line-1) {put(bounds,symbol.line-1,McpBoundary(symbol.kind,some(symbol.name)));}
+    }
+    let mut i=0;
+    for line in lines {
+        let mut heading=text.trim(line);
+        if text.starts_with(heading,"#") && !text.starts_with(heading,"#!") && !text.starts_with(heading,"#[") {
+            while let some(rest)=text.strip_prefix(heading,"#") {heading=rest;}
+            heading=text.trim(heading);
+            if heading!="" {if let none()=map_get(bounds,i) {put(bounds,i,McpBoundary("section",some(text.truncate_utf8(heading,120))));}}
+        }
+        i+=1;
+    }
+    return bounds;
+}
+
+struct McpCorpus(int documents,int tokens,map<text,int> frequencies);
+fn mcp_corpus(list<McpIndexedFile> files) -> McpCorpus {
+    let mut documents=0;
+    let mut tokens=0;
+    let mut df=map<text,int>();
+    for file in files {
+        for chunk in file.chunks {
+            documents+=1;
+            tokens+=chunk.token_count;
+            for term in map_keys(chunk.frequencies) {put(df,term,option_unwrap_or(map_get(df,term),0)+1);}
+        }
+    }
+    return McpCorpus(documents,tokens,df);
+}
+fn mcp_count_order(McpTermCount row) -> int {return 18446744073709551615-row.count;}
+fn mcp_expansion_order(McpExpansion pair) -> int {return 18446744073709551615-math.bits(pair.confidence);}
+fn mcp_vocabulary(McpCorpus corpus) -> map<text,bool> {
+    let mut counts=list<McpTermCount>();
+    for term in map_keys(corpus.frequencies) {
+        let count=option_unwrap_or(map_get(corpus.frequencies,term),0);
+        let size=text.byte_len(term);
+        if size>=3 && size<=96 && count>=2 && (corpus.documents<20 || count<corpus.documents/2) {push(counts,McpTermCount(term,count));}
+    }
+    let mut selected=map<text,bool>();
+    let mut accepted=0;
+    for row in sorted_by(counts,mcp_count_order) {
+        if accepted==20000 {break;}
+        put(selected,row.term,true);accepted+=1;
+    }
+    return selected;
+}
+fn mcp_expansions(list<McpIndexedFile> files,McpCorpus corpus,list<text> query) -> list<McpExpansion> {
+    let vocabulary=mcp_vocabulary(corpus);
+    let mut sought=map<text,bool>();
+    for token in query {if let some(entry)=map_get(vocabulary,token) {put(sought,token,true);}}
+    if list_len(map_keys(sought))==0 {return list<McpExpansion>();}
+    // A query uses only its own rows of the corpus co-occurrence matrix.
+    // Populate those rows in the same document and descending term-frequency order.
+    let mut co=map<text,map<text,int>>();
+    for file in files {
+        for chunk in file.chunks {
+            let mut relevant=false;
+            for token in query {if let some(tf)=map_get(chunk.frequencies,token) {relevant=true;break;}}
+            if !relevant {continue;}
+            let mut terms=list<McpTermCount>();
+            for term in map_keys(chunk.frequencies) {
+                if let some(included)=map_get(vocabulary,term) {push(terms,McpTermCount(term,option_unwrap_or(map_get(chunk.frequencies,term),0)));}
+            }
+            let mut top=list<text>();
+            for entry in sorted_by(terms,mcp_count_order) {if list_len(top)==10 {break;} push(top,entry.term);}
+            for source in top {
+                if let none()=map_get(sought,source) {continue;}
+                let mut counts=option_unwrap_or(map_take(co,source),map<text,int>());
+                for target in top {
+                    if target==source {continue;}
+                    let count=option_unwrap_or(map_get(counts,target),0);
+                    if count>0 || list_len(map_keys(counts))<48 {put(counts,target,count+1);}
+                }
+                put(co,source,counts);
+            }
+        }
+    }
+    let mut merged=map<text,f32>();
+    for source in map_keys(co) {
+        let row=option_unwrap_or(map_take(co,source),map<text,int>());
+        let source_df=math.real(option_unwrap_or(map_get(corpus.frequencies,source),1));
+        let mut neighbors=list<McpExpansion>();
+        for neighbor in map_keys(row) {
+            let n=option_unwrap_or(map_get(row,neighbor),0);
+            if n<2 {continue;}
+            let target_df=math.real(option_unwrap_or(map_get(corpus.frequencies,neighbor),1));
+            let confidence=math.narrow(math.real(n)/math.sqrt64(source_df*target_df));
+            push(neighbors,McpExpansion(neighbor,confidence));
+        }
+        let ordered=sorted_by(neighbors,mcp_expansion_order);
+        if list_len(ordered)==0 {continue;}
+        let maximum=ordered[0].confidence;
+        let mut i=0;
+        for neighbor in ordered {
+            if i==12 {break;} i+=1;
+            let value=neighbor.confidence/maximum;
+            if value>option_unwrap_or(map_get(merged,neighbor.term),0.0) {put(merged,neighbor.term,value);}
+        }
+    }
+    let mut candidates=list<McpExpansion>();
+    for term in map_keys(merged) {push(candidates,McpExpansion(term,option_unwrap_or(map_get(merged,term),0.0)));}
+    let mut selected=list<McpExpansion>();
+    for candidate in sorted_by(candidates,mcp_expansion_order) {if list_len(selected)==12 {break;} push(selected,candidate);}
+    return selected;
+}
+fn mcp_query_features(text query,list<McpExpansion> neighbors) -> map<int,f32> {
+    let mut features=mcp_features(query);
+    for pair in neighbors {
+        let related=mcp_features(pair.term);
+        for dim in map_keys(related) {
+            let add=option_unwrap_or(map_get(related,dim),0.0)*pair.confidence*0.65;
+            put(features,dim,option_unwrap_or(map_get(features,dim),0.0)+add);
+        }
+    }
+    return mcp_normalize_vector(features);
+}
+fn mcp_sparse_dot(map<int,f32> query,map<int,f32> document) -> f64 {
+    let mut value=0.0;
+    for dim in map_keys(query) {
+        if let some(weight)=map_get(document,dim) {value+=weight*option_unwrap_or(map_get(query,dim),0.0);}
+    }
+    return math.widen(value);
+}
+fn mcp_idfs(McpCorpus corpus,list<text> query) -> map<text,f64> {
+    let mut idfs=map<text,f64>();
+    for term in query {
+        if let some(freq)=map_get(corpus.frequencies,term) {
+            put(idfs,term,math.ln64(1.0f64+(math.real(corpus.documents-freq)+0.5f64)/(math.real(freq)+0.5f64)));
+        }
+    }
+    return idfs;
+}
+fn mcp_bm25(McpIndexChunk chunk,list<text> terms,map<text,f64> idfs,f64 average) -> f64 {
+    let mut total=0.0f64;
+    let mut matched=0;
+    let correction=1.5f64*(1.0f64-0.72f64+0.72f64*math.real(chunk.token_count)/average);
+    for term in terms {
+        if let some(raw)=map_get(chunk.frequencies,term) {
+            let tf=math.real(raw);
+            total+=option_unwrap_or(map_get(idfs,term),0.0f64)*(tf*2.5f64/(tf+correction));
+            matched+=1;
+        }
+    }
+    if matched==list_len(terms) {total*=1.35f64;}
+    else if matched>1 {total*=1.0f64+math.real(matched)*0.05f64;}
+    return total;
+}
+struct McpRankCandidate(McpRankHit hit,f64 weight);
+fn mcp_rank_order(McpRankHit row) -> int {return 18446744073709551615-math.bits64(row.score);}
+fn mcp_rank_path(McpRankHit row) -> text {return row.path;}
+fn mcp_rank_line(McpRankHit row) -> int {return row.start_line;}
+fn mcp_hits_overlap(McpRankHit a,McpRankHit b) -> bool {
+    if a.repository!=b.repository || a.path!=b.path {return false;}
+    let lower=if a.start_line>b.start_line {a.start_line} else {b.start_line};
+    let upper=if a.end_line<b.end_line {a.end_line} else {b.end_line};
+    if upper<lower {return false;}
+    let len_a=a.end_line-a.start_line+1;
+    let len_b=b.end_line-b.start_line+1;
+    let minimum=if len_a<len_b {len_a} else {len_b};
+    return (upper-lower+1)*100>=minimum*55;
+}
+fn mcp_rank(McpWorkspace ws,list<McpIndexedFile> files,text query,option<text> repository,list<text> tags,text mode,int limit) -> result<McpRanking> {
+    let terms=mcp_terms(query,24);
+    if list_len(terms)==0 {return err("query must contain at least one searchable word or symbol");}
+    if let some(repo)=repository {let known=mcp_repo(ws,repo)?;}
+    let corpus=mcp_corpus(files);
+    let average=if corpus.documents==0 {1.0f64} else {math.real(corpus.tokens)/math.real(corpus.documents)};
+    let idfs=mcp_idfs(corpus,terms);
+    let mut neighbors=list<McpExpansion>();
+    let mut projection=map<int,f32>();
+    if mode!="lexical" {neighbors=mcp_expansions(files,corpus,terms);projection=mcp_query_features(query,neighbors);}
+    let mut weights=map<text,f64>();
+    for repo in ws.repositories {
+        if let some(name)=repository {if name!=repo.name {continue;}}
+        let mut included=true;
+        for tag in tags {if !cli_one_of(tag,repo.tags) {included=false;break;}}
+        if included {put(weights,repo.name,option_unwrap_or(json.real(repo.weight),1.0f64));}
+    }
+    let mut candidates=list<McpRankCandidate>();
+    let mut max_lexical=0.000000001f64;
+    for file in files {
+        if let some(weight)=map_get(weights,file.repository) {
+            for chunk in file.chunks {
+                let lexical=if mode=="semantic" {0.0f64} else {mcp_bm25(chunk,terms,idfs,average)};
+                let semantic=if mode=="lexical" {0.0f64} else {mcp_sparse_dot(projection,chunk.semantic)};
+                if lexical>max_lexical {max_lexical=lexical;}
+                if mode=="hybrid" && lexical==0.0f64 && semantic<0.12f64 {continue;}
+                if mode=="semantic" && semantic<0.04f64 {continue;}
+                if mode=="lexical" && lexical==0.0f64 {continue;}
+                push(candidates,McpRankCandidate(McpRankHit(file.repository,file.path,chunk.start,chunk.end,0.0f64,lexical,semantic,chunk.kind,chunk.symbol,chunk.risk_rules,"",0),weight));
+            }
+        }
+    }
+    let mut ranked=list<McpRankHit>();
+    for candidate in candidates {
+        let mut entry=candidate.hit;
+        entry.lexical_score/=max_lexical;
+        let mut score=entry.lexical_score*0.68f64+entry.semantic_score*0.32f64;
+        if mode=="lexical" {score=entry.lexical_score;}
+        if mode=="semantic" {score=entry.semantic_score;}
+        if score<=0.0001f64 {continue;}
+        if let some(symbol)=entry.symbol {
+            let lower=text.ascii_lower(symbol);
+            for term in terms {if text_contains(lower,term) {score*=1.08f64;break;}}
+        }
+        entry.score=score*candidate.weight;
+        push(ranked,entry);
+    }
+    let ordered=sorted_by(sorted_by(sorted_by(ranked,mcp_rank_line),mcp_rank_path),mcp_rank_order);
+    let mut returned=list<McpRankHit>();
+    for hit in ordered {
+        if list_len(returned)>=limit {break;}
+        let mut overlaps=false;
+        for selected in returned {if mcp_hits_overlap(selected,hit) {overlaps=true;break;}}
+        if overlaps {continue;}
+        match mcp_file_excerpt(mcp_repo(ws,hit.repository)?,hit.path,hit.start_line,hit.end_line,12288) {
+            err(reason) {stderr(text_join(["[gitbox-mcp] stale index entry ",hit.repository,"/",hit.path,": ",reason],""));}
+            ok(excerpt) {
+                let safe=mcp_git_sanitize(ws,excerpt.content)?;
+                let mut row=hit;
+                row.end_line=excerpt.end_line;
+                row.content=safe.content;
+                row.redactions=safe.count;
+                push(returned,row);
+            }
+        }
+    }
+    return ok(McpRanking(returned,neighbors));
+}

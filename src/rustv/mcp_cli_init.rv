@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std fs;
+use std json;
+use std text;
+use std toml;
+
+json struct McpCollectionRoots(list<text> roots);
+
+fn mcp_canonical_directory(path directory) -> result<path> {
+    let mut resolved=directory;
+    match fs.canonical(directory) {
+        ok(value) {resolved=value;}
+        err(reason) {return err(text_join(["cannot open repository directory ",fs.display(directory),": ",reason],""));}
+    }
+    if !fs.is_directory(resolved)? {return err(text_join(["repository root is not a directory:",fs.display(resolved)]," "));}
+    if let none()=fs.to_text(resolved) {return err(text_join(["repository root must be a valid UTF-8 path:",fs.display(resolved)]," "));}
+    return ok(resolved);
+}
+
+fn mcp_collection_toml(list<text> roots) -> result<text> {
+    let root_line=toml.encode_pretty(McpCollectionRoots(roots))?;
+    return ok(text_join([
+        "# Local, read-only Gitbox MCP collection. Relative roots resolve from this file.",
+        "# Add [repositories.\"owner/repo\"] tables for alias, tags, and retrieval weight.",
+        "version = 1",
+        text.trim(root_line),
+        "include = []",
+        "exclude = [",
+        "    \"**/generated/**\",",
+        "    \"**/coverage/**\",",
+        "]",
+        "max_file_bytes = 2097152",
+        "max_index_files = 25000",
+        "max_index_bytes = 268435456",
+        "max_index_chunks = 250000",
+        "max_shard_files = 15000",
+        "max_shard_bytes = 134217728",
+        "max_shard_chunks = 125000",
+        "route_repositories = 4",
+        "max_loaded_shards = 4",
+        "freshness_interval_seconds = 5",
+        "include_linked_worktrees = true",
+        "",
+        "[repositories]",
+        "",
+        "[artifacts]",
+        "",
+        "[security]",
+        "redact_secrets = true",
+        "scan_prompt_injection = true",
+        "sensitive_path_fragments = []",
+        ""
+    ],"\n"));
+}
+
+fn mcp_init_collection(path target,list<path> roots,bool force) -> result<int> {
+    let directory=mcp_canonical_directory(target)?;
+    let file=fs.join(directory,".gitbox-mcp.toml");
+    if fs.exists(file)? && !force {return err(text_join(["collection already exists at ",fs.display(file),"; use --force to replace it"],""));}
+    let mut rendered=list<text>();
+    let anchor=path_text(directory)?;
+    let prefix=if text.ends_with(anchor,"/") {anchor} else {text_join([anchor,"/"],"")};
+    for root in roots {
+        let absolute=path_text(mcp_canonical_directory(fs.join_path(directory,root))?)?;
+        let mut value=absolute;
+        if let some(relative)=text.strip_prefix(absolute,prefix) {
+            if relative!="" {value=relative;}
+        }
+        if !cli_one_of(value,rendered) {push(rendered,value);}
+    }
+    if list_len(rendered)==0 {push(rendered,".");}
+    let wrote=fs.replace_text_preserving_mode(file,mcp_collection_toml(rendered)?)?;
+    let workspace=mcp_workspace_open(file)?;
+    print(text_join(["Created ",fs.display(file)," with ",int_text(list_len(rendered))," root(s); ",int_text(list_len(workspace.repositories))," repositories are currently visible."],""));
+    return ok(0);
+}

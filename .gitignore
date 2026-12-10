@@ -1,2 +1,4 @@
 /target/
 /builddir/
+/build/
+__pycache__/

@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std json;
+use std text;
+use std time;
+use std fs;
+use std task;
+
+json struct McpEvidence(text repository,text path,int start_line,int end_line,f64 score,text chunk_kind,option<text> symbol,list<text> prompt_injection_rules,int redactions,text resource_uri,text content);
+json struct McpContextHeader(text id,option<text> session_id,int query_count,int citation_count,int delta_citations,int expires_unix_seconds);
+json struct McpContextTrust(bool retrieved_content_is_untrusted,bool prompt_injection_labels_are_heuristic,bool secret_redaction_enabled);
+json struct McpContextData(text query,option<text> repository,list<text> tags,int token_budget,int approximate_tokens,bool budget_limited,list<McpEvidence> evidence,list<McpDefinition> definitions,list<McpEdge> dependency_edges,list<McpContract> contracts,list<json.Value> exact_index_facts,list<json.Value> engineering_facts,list<McpMemoryEntry> project_memory,list<McpGitSnapshot> git_status,json.Value index,McpRetrievalTrace retrieval_trace,McpContextHeader context,McpContextTrust trust);
+struct McpSupplement(list<McpDefinition> definitions,list<McpEdge> edges,list<McpContract> contracts,list<json.Value> exact,list<json.Value> engineering);
+fn mcp_any_terms(text needle,list<text> terms) -> bool {
+    for word in terms {if text_contains(needle,word) {return true;}}
+    return false;
+}
+fn mcp_context_supplement(McpWorkspace ws,McpRetrievalState state,text query,list<McpRoute> routes) -> result<McpSupplement> {
+    let words=mcp_terms(query,24);
+    let mut seen=map<text,bool>();let mut definitions=list<McpDefinition>();
+    let mut edges=list<McpEdge>();let mut contracts=list<McpContract>();
+    let mut exact=list<json.Value>();let mut engineering=list<json.Value>();
+    for route in routes {
+        if let some(shard)=task.cache_peek(state.shards,route.repository) {
+            let mut term_count=0;
+            for word in words {
+                if term_count==8 || list_len(definitions)==20 {break;} term_count+=1;
+                let mut n=0;
+                for hit in sorted_by(mcp_matching_definitions(shard.files,word),mcp_ranked_definition_key) {
+                    if n==4 || list_len(definitions)==20 {break;} n+=1;
+                    let d=hit.item;let key=mcp_source_key(d.repository,d.path,d.line);
+                    if let none()=map_get(seen,key) {put(seen,key,true);push(definitions,d);}
+                }
+            }
+            let sub=McpWorkspace(shard.repo.root,shard.repo.root,[shard.repo.root],[shard.repo],ws.config);
+            let graph=mcp_dependency_graph(sub,shard.files);
+            for edge in graph.edges {if list_len(edges)==100 {break;} push(edges,edge);}
+            for contract in graph.contracts {
+                if list_len(contracts)==50 {break;}
+                if contract.repository==route.repository || text_contains(text.ascii_lower(query),text.ascii_lower(contract.name)) {push(contracts,contract);}
+            }
+            let mut local_exact=0;let mut local_engineering=0;
+            for file in shard.files {
+                for fact in file.exact_facts {
+                    if local_exact==20 || list_len(exact)==30 {break;}
+                    if mcp_any_terms(text.ascii_lower(text_join([fact.symbol,fact.detail]," ")),words) {push(exact,mcp_exact_json(fact)?);local_exact+=1;}
+                }
+                for fact in file.engineering_facts {
+                    if local_engineering==20 || list_len(engineering)==30 {break;}
+                    if mcp_any_terms(text.ascii_lower(text_join([fact.name,fact.message,fact.category]," ")),words) {push(engineering,mcp_engineering_json(fact)?);local_engineering+=1;}
+                }
+            }
+        }
+    }
+    return ok(McpSupplement(definitions,edges,contracts,exact,engineering));
+}
+fn mcp_context_memory(McpWorkspace ws,text query,option<text> repo) -> result<list<McpMemoryEntry>> {
+    let terms=mcp_terms(query,24);let now=time.unix_ms()?/1000;
+    let file=fs.join(mcp_data_directory(ws)?,"memory.json");
+    let mut matches=list<McpMemoryEntry>();
+    for entry in mcp_load_memory(file)?.entries {
+        if let some(expires)=entry.expires_unix_seconds {if expires<=now {continue;}}
+        if let some(head)=entry.recorded_head {if let some(name)=entry.repository {if mcp_memory_head(ws,entry.repository)!=entry.recorded_head {continue;}}}
+        if let some(name)=repo {if let some(scope)=entry.repository {if scope!=name {continue;}}}
+        if mcp_any_terms(text.ascii_lower(entry.fact),terms) {push(matches,entry);if list_len(matches)==20 {break;}}
+    }
+    return ok(matches);
+}
+fn mcp_arg_flag(json.Value args,text key,bool fallback) -> result<bool> {
+    if let some(value)=json.get(args,key) {if !json.is_null(value) {
+        if let some(flag)=json.bool(value) {return ok(flag);}
+        return err(text_join([key," must be a boolean"],""));
+    }}
+    return ok(fallback);
+}
+fn mcp_get_context(McpWorkspace ws,json.Value args,McpRetrievalState state) -> result<json.Value> {
+    mcp_argument_keys(args,["query","repository","tags","token_budget","include_git","context_id","session_id","repository_limit","lifecycle_bounded"])?;
+    let query=mcp_symbol_query(args,"query")?;
+    let requested=mcp_optional_text(args,"context_id")?;let session=mcp_optional_text(args,"session_id")?;
+    if let some(id)=requested {if !mcp_printable(id,256) {return err("context_id must be 1-256 printable characters");}}
+    if let some(label)=session {if !mcp_printable(label,256) {return err("session_id must be 1-256 printable characters");}}
+    let existing=mcp_existing_context(ws,requested,session)?;
+    let repo=mcp_optional_text(args,"repository")?;let tags=mcp_tag_filters(args)?;
+    let budget=option_unwrap_or(mcp_optional_int(args,"token_budget")?,12000);
+    if budget<1000 || budget>50000 {return err("token_budget must be between 1000 and 50000");}
+    let with_git=mcp_arg_flag(args,"include_git",true)?;
+    let limit=option_unwrap_or(mcp_optional_int(args,"repository_limit")?,mcp_index_limit(ws.config,"route_repositories",4));
+    if limit<1 || limit>50 {return err("repository_limit must be between 1 and 50");}
+    let bounded=mcp_arg_flag(args,"lifecycle_bounded",false)?;
+    let batch=if bounded {mcp_lifecycle_search(ws,state,query,repo,tags,20,limit)?} else {mcp_adaptive_search(ws,state,query,repo,tags,"hybrid",20,limit)?};
+    let identity=mcp_workspace_identity(ws)?;
+    let mut previous=list<McpCitation>();let mut original_session=session;
+    if let some(entry)=existing {if identity==entry.workspace_identity {previous=entry.citations;} original_session=entry.session_id;}
+    let mut evidence=list<McpEvidence>();let mut relevant=map<text,bool>();
+    if let some(name)=repo {put(relevant,name,true);}
+    for raw in batch.hits {
+        if let some(hit)=mcp_unseen_hit(raw,previous) {
+            put(relevant,hit.repository,true);
+            push(evidence,McpEvidence(hit.repository,hit.path,hit.start_line,hit.end_line,mcp_round_score(hit.score),hit.chunk_kind,hit.symbol,hit.prompt_injection_rules,hit.redactions,mcp_file_uri(hit.repository,hit.path),hit.content));
+        }
+    }
+    let extra=mcp_context_supplement(ws,state,query,batch.trace.routes)?;
+    let mut statuses=list<McpGitSnapshot>();
+    if with_git {for candidate in ws.repositories {
+        if list_len(map_keys(relevant))==0 || option_unwrap_or(map_get(relevant,candidate.name),false) {
+            if let ok(status)=mcp_git_status_snapshot(ws,candidate) {push(statuses,status);}
+        }
+        if list_len(statuses)==20 {break;}
+    }}
+    let id=option_unwrap_or(requested,mcp_context_new_id(identity,session,query)?);
+    let max=18446744073709551615;
+    let provisional=McpContextHeader(id,original_session,max,max,max,max);
+    let memory=mcp_context_memory(ws,query,repo)?;
+    let trust=McpContextTrust(true,true,mcp_redaction_enabled(ws)?);
+    let data=McpContextData(query,repo,tags,budget,budget,false,evidence,extra.definitions,extra.edges,extra.contracts,extra.exact,extra.engineering,memory,statuses,batch.index,batch.trace,provisional,trust);
+    let mut fitted=mcp_fit_context(json.value(data)?,budget)?;
+    let delivered=mcp_context_array(fitted,"evidence");
+    let saved=mcp_record_context(ws,id,session,identity,query,delivered)?;
+    let header=McpContextHeader(saved.id,saved.session_id,list_len(saved.queries),list_len(saved.citations),list_len(delivered),saved.expires_unix_seconds);
+    fitted=json.with_field(fitted,"context",json.value(header)?)?;
+    let approximate=(text.byte_len(json.encode(mcp_render_context(fitted)?))+3)/4;
+    return mcp_render_context(json.with_field(fitted,"approximate_tokens",json.value(approximate)?)?);
+}

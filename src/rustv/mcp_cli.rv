@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Command grammar and usage from Gitbox ff387de src/mcp.rs.
+use std fs;
+use std json;
+use std text;
+use std regex;
+
+fn mcp_usage() -> text {
+    return text_join([
+        "usage: gitbox mcp <target> [--name NAME] [--scope user|project] [--project DIR] [--profile PROFILE] [--force]",
+        "       gitbox mcp init <directory> [--root PATH]... [--force]",
+        "       gitbox mcp index <target> [--force]",
+        "       gitbox mcp status <target> [--json]",
+        "       gitbox mcp watch <target> [--interval SECONDS]",
+        "       gitbox mcp eval <target> <questions.json> [--limit N]",
+        "       gitbox mcp serve <target> [--profile PROFILE]",
+        "       gitbox mcp bridge <target> [--profile PROFILE]",
+        "       gitbox mcp hook <target>",
+        "       gitbox mcp daemon <target>",
+        "       gitbox mcp daemon-status <target> [--json]",
+        "       gitbox mcp daemon-stop <target>",
+        "       gitbox mcp doctor <target> [--json]",
+        "       gitbox mcp top <target> [--json]",
+        "       gitbox mcp dashboard <target> [--once] [--html PATH]",
+        "       gitbox mcp logs <target> [--lines N] [--follow]",
+        "",
+        "Register local project context across repositories below a directory or in a",
+        ".gitbox-mcp.toml collection. Codex launches the STDIO server automatically.",
+        "",
+        "Options:",
+        "  --name NAME   Codex MCP registration name (default: gitbox)",
+        "  --scope SCOPE Registration scope: user (default) or trusted project",
+        "  --project DIR Write project-scoped registration to DIR/.codex/config.toml",
+        "  --force       Replace a different Codex MCP registration with the same name",
+        "  --profile P   context (default), review, history, architecture, or full",
+        "",
+        "The bridge subcommand is the protocol entry point used by Codex. It connects",
+        "to one local shared daemon, starting it when needed. The serve subcommand",
+        "remains available as a direct, single-session fallback. The hook subcommand",
+        "reads one Codex command-hook event from stdin and fails open on timeout.",
+    ], "\n");
+}
+
+struct McpCliOptions(text command, list<path> paths, list<path> roots, text name, text scope, option<path> project, text profile, bool force, bool json_output, bool once, option<path> html, bool follow, int lines, int interval, int limit);
+
+fn mcp_cli_usage_error(text message) -> text {
+    return text_join([message, mcp_usage()], "\n\n");
+}
+
+fn mcp_profile(text value) -> result<text> {
+    if cli_one_of(value, ["context", "review", "history", "architecture", "full"]) {return ok(value);}
+    return err(text_join(["invalid tool profile ",json.encode_record(value)?,"; expected context, review, history, architecture, or full"],""));
+}
+
+fn mcp_number(text value, text flag, int maximum, text invalid, text range) -> result<int> {
+    match text.parse_u64(value) {
+        some(parsed) {
+            if parsed < 1 || parsed > maximum {return err(text_join([flag,range]," "));}
+            return ok(parsed);
+        }
+        none() {return err(text_join([flag,invalid]," "));}
+    }
+}
+
+fn mcp_parse_cli(list<path> arguments) -> result<McpCliOptions> {
+    let count = list_len(arguments);
+    for item in arguments {
+        if cli_one_of(path_text(item)?,["-h","--help"]) {
+            return ok(McpCliOptions("help",[],[],"gitbox","user",none(),"context",false,false,false,none(),false,100,5,10));
+        }
+    }
+    let mut command = "setup";
+    let mut i = 1;
+    if count > 1 {
+        let first = path_text(arguments[1])?;
+        if cli_one_of(first,["serve","bridge","hook","daemon","init","index","status","watch","eval","daemon-status","daemon-stop","doctor","top","dashboard","logs"]) {
+            command = first;
+            i=2;
+        }
+    }
+    let mut options=McpCliOptions(command,[],[],"gitbox","user",none(),"context",false,false,false,none(),false,100,5,10);
+    let mut positionals: list<path> = [];
+    let mut roots: list<path> = [];
+    if command == "serve" || command == "bridge" {
+        if i == count {return err(mcp_cli_usage_error(text_join(["mcp", command, "requires a collection file or directory"]," ")));}
+        push(positionals,arguments[i]);
+        i=i+1;
+        options.profile="full";
+        while i < count {
+            let flag=path_text(arguments[i])?;
+            if flag!="--profile" {return err(mcp_cli_usage_error(text_join(["unknown mcp",command,"option",json.encode_record(flag)?]," ")));}
+            i=i+1;
+            if i==count {return err("--profile requires a value");}
+            options.profile=mcp_profile(path_text(arguments[i])?)?;
+            i=i+1;
+        }
+    } else if command=="hook" || command=="daemon" {
+        if count!=3 {return err(mcp_cli_usage_error(text_join(["mcp",command,"requires exactly one collection file or directory"]," ")));}
+        push(positionals,arguments[2]);
+        i=count;
+    }
+    while i < count {
+        let arg=path_text(arguments[i])?;
+        if command=="init" && arg=="--root" {
+            i=i+1;
+            if i==count {return err(mcp_cli_usage_error("--root requires a path"));}
+            push(roots,arguments[i]);
+        } else if arg=="--force" && cli_one_of(command,["setup","init","index"]) {options.force=true;}
+        else if command=="setup" && cli_one_of(arg,["--name","--scope","--profile","--project"]) {
+            i=i+1;
+            if i==count {
+                let missing=if arg=="--project" {"--project requires a directory"} else {text_join([arg,"requires a value"]," ")};
+                return err(mcp_cli_usage_error(missing));
+            }
+            let value=path_text(arguments[i])?;
+            if arg=="--name" {options.name=value;}
+            else if arg=="--scope" {
+                if !cli_one_of(value,["user","project"]) {return err(mcp_cli_usage_error(text_join(["invalid --scope ",json.encode_record(value)?,"; expected user or project"],"")));}
+                options.scope=value;
+            } else if arg=="--project" {options.project=some(arguments[i]); options.scope="project";}
+            else {options.profile=mcp_profile(value)?;}
+        } else if arg=="--json" && cli_one_of(command,["status","daemon-status","doctor","top"]) {options.json_output=true;}
+        else if arg=="--once" && command=="dashboard" {options.once=true;}
+        else if arg=="--follow" && command=="logs" {options.follow=true;}
+        else if arg=="--html" && command=="dashboard" {
+            i=i+1;
+            if i==count {return err("--html requires an output path");}
+            options.html=some(arguments[i]);
+        } else if (command=="logs" && arg=="--lines") || (command=="watch" && arg=="--interval") || (command=="eval" && arg=="--limit") {
+            i=i+1;
+            if i==count {
+                if arg=="--lines" {return err("--lines requires a count");}
+                if arg=="--interval" {return err("--interval requires seconds");}
+                return err("--limit requires a result count");
+            }
+            let value=path_text(arguments[i])?;
+            if arg=="--lines" {options.lines=mcp_number(value,arg,10000,"must be an integer","must be between 1 and 10000")?;}
+            else if arg=="--interval" {options.interval=mcp_number(value,arg,3600,"must be an integer number of seconds","must be between 1 and 3600 seconds")?;}
+            else {options.limit=mcp_number(value,arg,20,"must be an integer","must be between 1 and 20")?;}
+        } else if text.starts_with(arg,"-") {
+            let prefix=if command=="setup" {"unknown mcp option"} else {text_join(["unknown mcp",command,"option"]," ")};
+            return err(mcp_cli_usage_error(text_join([prefix,arg]," ")));
+        } else {
+            if list_len(positionals)>0 && (command=="init" || command=="setup") {
+                let label=if command=="setup" {"unexpected extra mcp argument"} else {"unexpected extra mcp init argument"};
+                return err(mcp_cli_usage_error(text_join([label,json.encode_record(arg)?]," ")));
+            }
+            push(positionals,arguments[i]);
+        }
+        i=i+1;
+    }
+    if command=="setup" && !regex.is_match(regex.compile("^[a-zA-Z0-9._-]{1,64}\\z")?,options.name) {
+        return err("--name must contain 1-64 ASCII letters, digits, periods, hyphens, or underscores");
+    }
+    if list_len(positionals)==0 && (command=="init" || command=="setup") {return err(mcp_usage());}
+    let wanted=if command=="eval" {2} else {1};
+    if list_len(positionals)!=wanted {return err(mcp_cli_usage_error(text_join(["invalid mcp",command,"arguments"]," ")));}
+    options.paths=positionals;
+    options.roots=roots;
+    return ok(options);
+}
+
+fn mcp_cli(list<path> arguments) -> result<int> {
+    let options=mcp_parse_cli(arguments)?;
+    if options.command=="help" {print(mcp_usage());return ok(0);}
+    let target=options.paths[0];
+    if options.command=="serve" {return mcp_serve(target,options.profile);}
+    if options.command=="hook" {return mcp_hook(target);}
+    if options.command=="bridge" {return mcp_bridge(target,options.profile);}
+    if options.command=="daemon" {return mcp_start_daemon(target);}
+    if options.command=="index" {return mcp_index(target,options.force);}
+    if options.command=="status" {return mcp_status(target,options.json_output);}
+    if options.command=="watch" {return mcp_watch(target,options.interval);}
+    if options.command=="init" {return mcp_init_collection(target,options.roots,options.force);}
+    if cli_one_of(options.command,["logs","daemon-status","daemon-stop"]) {return mcp_daemon_control(target,options);}
+    if options.command=="setup" {return mcp_setup(target,options);}
+    let workspace=mcp_workspace_open(target)?;
+    if options.command=="eval" {return mcp_eval(workspace,options.paths[1],options.limit);}
+    if options.command=="doctor" {return mcp_doctor_report(workspace,options.json_output);}
+    if options.command=="top" || options.command=="dashboard" {return mcp_dashboard(workspace,options);}
+    return err(text_join(["mcp",options.command,"is unavailable in this RustV build"]," "));
+}

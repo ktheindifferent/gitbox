@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std fs;
+use std bytes;
+use std json;
+use std encoding;
+use std time;
+use std text;
+use std toml;
+
+json struct McpIdentityRepo(option<text> alias,list<text> tags,json.Value weight);
+json struct McpIdentityArtifact(text path,list<text> tags,json.Value weight);
+json struct McpIdentitySecurity(bool redact_secrets,bool scan_prompt_injection,list<text> sensitive_path_fragments);
+json struct McpIdentityCollection(option<int> version,list<text> roots,list<text> include,list<text> exclude,option<int> max_file_bytes,option<int> max_index_files,option<int> max_index_bytes,option<int> max_index_chunks,option<int> max_shard_files,option<int> max_shard_bytes,option<int> max_shard_chunks,option<int> route_repositories,option<int> max_loaded_shards,option<int> freshness_interval_seconds,option<bool> include_linked_worktrees,map<text,McpIdentityRepo> repositories,map<text,McpIdentityArtifact> artifacts,McpIdentitySecurity security);
+json struct McpCitation(text repository,text path,int start_line,int end_line,text content_sha1,option<text> recorded_head);
+json struct McpContextEntry(text id,option<text> session_id,text workspace_identity,list<text> queries,list<McpCitation> citations,int created_unix_seconds,int updated_unix_seconds,int expires_unix_seconds);
+json struct McpContextStore(int version,list<McpContextEntry> entries);
+json struct McpCitationStatus(text repository,text path,int start_line,int end_line,bool current,bool head_changed,option<text> error);
+json struct McpContextStatus(text id,option<text> session_id,bool configuration_current,list<text> queries,int citation_count,int current_citations,int stale_citations,int created_unix_seconds,int updated_unix_seconds,int expires_unix_seconds,list<McpCitationStatus> citations);
+json struct McpContextMatches(list<McpContextStatus> contexts,bool verified);
+json struct McpContextClosed(int closed,option<text> context_id,option<text> session_id);
+
+fn mcp_identity_weight(json.Value settings) -> result<json.Value> {
+    let value=mcp_member(settings,"weight",json.parse("1.0")?);
+    if let some(n)=json.int(value) {return json.parse(text_join([int_text(n),".0"],""));}
+    return ok(value);
+}
+fn mcp_workspace_identity(McpWorkspace ws) -> result<text> {
+    let cfg=ws.config;
+    let empty=json.parse("{}")?;
+    let sec=mcp_member(cfg,"security",empty);
+    let security=McpIdentitySecurity(mcp_flag(sec,"redact_secrets",true)?,mcp_flag(sec,"scan_prompt_injection",true)?,mcp_strings(sec,"sensitive_path_fragments")?);
+    let mut repos=map<text,McpIdentityRepo>();
+    let mut artifacts=map<text,McpIdentityArtifact>();
+    let rs=mcp_member(cfg,"repositories",empty);
+    for name in mcp_names(rs)? {
+        let item=mcp_member(rs,name,empty);
+        put(repos,name,McpIdentityRepo(mcp_optional_text(item,"alias")?,mcp_strings(item,"tags")?,mcp_identity_weight(item)?));
+    }
+    let art=mcp_member(cfg,"artifacts",empty);
+    for name in mcp_names(art)? {
+        let item=mcp_member(art,name,empty);
+        put(artifacts,name,McpIdentityArtifact(mcp_string(item,"path","")?,mcp_strings(item,"tags")?,mcp_identity_weight(item)?));
+    }
+    let mut linked: option<bool> = none();
+    if let some(flag)=json.get(cfg,"include_linked_worktrees") {linked=json.bool(flag);}
+    let collection=McpIdentityCollection(mcp_optional_int(cfg,"version")?,mcp_strings(cfg,"roots")?,mcp_strings(cfg,"include")?,mcp_strings(cfg,"exclude")?,mcp_optional_int(cfg,"max_file_bytes")?,mcp_optional_int(cfg,"max_index_files")?,mcp_optional_int(cfg,"max_index_bytes")?,mcp_optional_int(cfg,"max_index_chunks")?,mcp_optional_int(cfg,"max_shard_files")?,mcp_optional_int(cfg,"max_shard_bytes")?,mcp_optional_int(cfg,"max_shard_chunks")?,mcp_optional_int(cfg,"route_repositories")?,mcp_optional_int(cfg,"max_loaded_shards")?,mcp_optional_int(cfg,"freshness_interval_seconds")?,linked,repos,artifacts,security);
+    let mut parts=["gitbox-mcp-workspace-v1"];
+    for root in ws.roots {push(parts,fs.display(root));}
+    push(parts,toml.encode(collection)?);
+    return ok(encoding.sha1(encoding.bytes(text_join(parts,encoding.text(hex"00")?))));
+}
+fn mcp_context_entries(path file) -> result<list<McpContextEntry>> {
+    if fs.link_kind(file)?=="missing" {return ok(list<McpContextEntry>());}
+    let source=encoding.text(fs.read_regular_bounded(file,16777216)?)?;
+    let store: McpContextStore=json.decode(source)?;
+    if store.version!=1 {return err(text_join(["unsupported context-pack version ",int_text(store.version)," in ",fs.display(file)],""));}
+    let now=time.unix_ms()?/1000;
+    let mut active=list<McpContextEntry>();
+    for entry in store.entries {if entry.expires_unix_seconds>now {push(active,entry);}}
+    return ok(active);
+}
+fn mcp_verify_citation(McpWorkspace ws,McpCitation citation) -> McpCitationStatus {
+    let name=citation.repository;
+    let file=citation.path;
+    let start=citation.start_line;
+    let end=citation.end_line;
+    if let ok(repo)=mcp_repo(ws,name) {
+        if !mcp_path_allowed(ws,file) {
+            return McpCitationStatus(name,"[excluded by current collection policy]",start,end,false,true,some("citation path is excluded by current collection policy"));
+        }
+        let mut changed=false;
+        if let some(head)=citation.recorded_head {changed=mcp_memory_head(ws,some(name))!=citation.recorded_head;}
+        if start==0 {return McpCitationStatus(name,file,start,end,false,changed,some("start_line must be at least 1"));}
+        match mcp_file_excerpt(repo,file,start,end,12288) {
+            ok(excerpt) {
+                let mut content=excerpt.content;
+                if let ok(redact)=mcp_redaction_enabled(ws) {if redact {content=mcp_sanitize(content).content;}}
+                return McpCitationStatus(name,file,start,end,encoding.sha1(encoding.bytes(content))==citation.content_sha1,changed,none());
+            }
+            err(reason) {return McpCitationStatus(name,file,start,end,false,changed,some(reason));}
+        }
+    }
+    return McpCitationStatus(name,file,start,end,false,true,some("repository is no longer in the collection"));
+}
+fn mcp_redaction_enabled(McpWorkspace ws) -> result<bool> {
+    let security=mcp_member(ws.config,"security",json.parse("{}")?);
+    return mcp_flag(security,"redact_secrets",true);
+}
+fn mcp_context_matches(McpContextEntry entry,option<text> id,option<text> session) -> bool {
+    if let some(wanted)=id {if entry.id!=wanted {return false;}}
+    if let some(wanted)=session {if session!=entry.session_id {return false;}}
+    return true;
+}
+fn mcp_context_status(McpWorkspace ws,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,["context_id","session_id","verify"])?;
+    let id=mcp_optional_text(args,"context_id")?;
+    let session=mcp_optional_text(args,"session_id")?;
+    if let none()=id {if let none()=session {return err("context_status requires context_id or session_id");}}
+    let mut verify=true;
+    if let some(value)=json.get(args,"verify") {if !json.is_null(value) {
+        if let some(flag)=json.bool(value) {verify=flag;} else {return err("verify must be a boolean");}
+    }}
+    let identity=mcp_workspace_identity(ws)?;
+    let mut matches=list<McpContextStatus>();
+    for entry in mcp_context_entries(fs.join(mcp_data_directory(ws)?,"contexts.json"))? {
+        if !mcp_context_matches(entry,id,session) {continue;}
+        let mut statuses=list<McpCitationStatus>();
+        let mut current=0;
+        if verify {for citation in entry.citations {
+            let status=mcp_verify_citation(ws,citation);
+            if status.current {current+=1;}
+            push(statuses,status);
+        }}
+        push(matches,McpContextStatus(entry.id,entry.session_id,entry.workspace_identity==identity,entry.queries,list_len(entry.citations),current,list_len(statuses)-current,entry.created_unix_seconds,entry.updated_unix_seconds,entry.expires_unix_seconds,statuses));
+    }
+    if list_len(matches)==0 {return err("no current context pack matched the selector");}
+    let flag=if verify {"true"} else {"false"};
+    return mcp_success(text_join([int_text(list_len(matches))," context pack(s) matched; citation verification=",flag,"."],""),json.value(McpContextMatches(matches,verify))?);
+}
+fn mcp_close_context(McpWorkspace ws,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,["context_id","session_id"])?;
+    let id=mcp_optional_text(args,"context_id")?;
+    let session=mcp_optional_text(args,"session_id")?;
+    if let none()=id {if let none()=session {return err("close_context requires context_id or session_id");}}
+    let dir=mcp_data_directory(ws)?;
+    fs.create_dirs(dir)?;
+    let lock=fs.lock_dir(dir)?;
+    let file=fs.join(dir,"contexts.json");
+    let mut entries=list<McpContextEntry>();let mut removed=0;
+    for entry in mcp_context_entries(file)? {if mcp_context_matches(entry,id,session) {removed+=1;} else {push(entries,entry);}}
+    let raw=json.encode_record_pretty(McpContextStore(1,entries))?;
+    if text.byte_len(raw)>16777216 {return err("context-pack store would exceed 16 MiB");}
+    fs.replace_text_with_mode(file,raw,0o600)?;
+    return mcp_success(text_join(["Closed ",int_text(removed)," local context pack(s)."],""),json.value(McpContextClosed(removed,id,session))?);
+}
+
+fn mcp_existing_context(McpWorkspace ws,option<text> id,option<text> session) -> result<option<McpContextEntry>> {
+    if let some(wanted)=id {
+        for entry in mcp_context_entries(fs.join(mcp_data_directory(ws)?,"contexts.json"))? {
+            if entry.id!=wanted {continue;}
+            if let some(actual)=entry.session_id {if let some(requested)=session {if requested!=actual {return err("context_id belongs to a different session_id");}}}
+            return ok(some(entry));
+        }
+        return err(text_join(["unknown or expired context_id ",text.debug_literal(wanted)],""));
+    }
+    return ok(none());
+}
+fn mcp_context_new_id(text identity,option<text> session,text query) -> result<text> {
+    let prefix=text_join([identity,option_unwrap_or(session,""),query,""],encoding.text(hex"00")?);
+    let digest=encoding.sha1(bytes.concat(encoding.bytes(prefix),time.unix_nanos_le()));
+    return ok(text_join(["ctx_",text.truncate_utf8(digest,20)],""));
+}
+fn mcp_context_order(McpContextEntry entry) -> int {return 18446744073709551615-entry.updated_unix_seconds;}
+fn mcp_record_context(McpWorkspace ws,text id,option<text> session,text identity,text query,list<json.Value> evidence) -> result<McpContextEntry> {
+    let now=time.unix_ms()?/1000;
+    let dir=mcp_data_directory(ws)?;fs.create_dirs(dir)?;
+    let lock=fs.lock_dir(dir)?;let file=fs.join(dir,"contexts.json");
+    let active=mcp_context_entries(file)?;
+    let mut next=McpContextEntry(id,session,identity,list<text>(),list<McpCitation>(),now,now,now+86400);
+    let mut entries=list<McpContextEntry>();
+    for existing in active {
+        if existing.id==id {
+            if let some(actual)=existing.session_id {if let some(requested)=session {if requested!=actual {return err("context_id belongs to a different session_id");}}}
+            next.session_id=existing.session_id;
+            if existing.workspace_identity==identity {next.queries=existing.queries;next.citations=existing.citations;next.created_unix_seconds=existing.created_unix_seconds;}
+        } else {push(entries,existing);}
+    }
+    let mut queries=next.queries;
+    if list_len(queries)==0 || queries[list_len(queries)-1]!=query {push(queries,query);}
+    let mut kept=list<text>();let mut i=0;
+    for q in queries {if i+20>=list_len(queries) {push(kept,q);} i+=1;}
+    next.queries=kept;
+    let mut citations=next.citations;
+    for hit in evidence {
+        let repo=mcp_context_word(hit,"repository");let path_name=mcp_context_word(hit,"path");
+        let start=option_unwrap_or(mcp_optional_int(hit,"start_line")?,1);let end=option_unwrap_or(mcp_optional_int(hit,"end_line")?,start);
+        let item=McpCitation(repo,path_name,start,end,encoding.sha1(encoding.bytes(mcp_context_word(hit,"content"))),mcp_memory_head(ws,some(repo)));
+        let mut seen=false;let mut updated=list<McpCitation>();
+        for c in citations {
+            if c.repository==repo && c.path==path_name && c.start_line==start && c.end_line==end {push(updated,item);seen=true;}
+            else {push(updated,c);}
+        }
+        if !seen {push(updated,item);}
+        citations=updated;
+    }
+    next.citations=citations;
+    push(entries,next);
+    let mut saved=list<McpContextEntry>();
+    for entry in sorted_by(entries,mcp_context_order) {if list_len(saved)==128 {break;} push(saved,entry);}
+    let data=json.encode_record_pretty(McpContextStore(1,saved))?;
+    if text.byte_len(data)>16777216 {return err("context-pack store would exceed 16 MiB");}
+    fs.replace_text_with_mode(file,data,0o600)?;
+    return ok(next);
+}
+fn mcp_unseen_hit(McpSearchHit original,list<McpCitation> previous) -> option<McpSearchHit> {
+    let mut hit=original;
+    while hit.start_line<=hit.end_line {
+        let mut delivered=0;let lines=text.lines(hit.content);
+        for citation in previous {
+            if citation.repository!=hit.repository || citation.path!=hit.path || citation.start_line!=hit.start_line || citation.end_line>hit.end_line || citation.end_line<hit.start_line {continue;}
+            let mut prefix=list<text>();
+            for line in lines {if list_len(prefix)>citation.end_line-hit.start_line {break;} push(prefix,line);}
+            if encoding.sha1(encoding.bytes(text.trim_end(text_join(prefix,"\n"))))==citation.content_sha1 && citation.end_line>delivered {delivered=citation.end_line;}
+        }
+        if delivered==0 {return some(hit);}
+        let mut rest=list<text>();let mut pos=hit.start_line;
+        for line in lines {if pos>delivered {push(rest,line);} pos+=1;}
+        hit.start_line=delivered+1;hit.content=text_join(rest,"\n");
+    }
+    return none();
+}
+fn mcp_rehydrate(McpWorkspace ws,text session) -> result<text> {
+    let identity=mcp_workspace_identity(ws)?;
+    for entry in mcp_context_entries(fs.join(mcp_data_directory(ws)?,"contexts.json"))? {
+        if entry.session_id!=some(session) || entry.workspace_identity!=identity {continue;}
+        let mut restored=text_join(["Gitbox resumed context ",entry.id," (",int_text(list_len(entry.queries))," prior queries, ",int_text(list_len(entry.citations))," citations).\n"],"");
+        let mut n=0;
+        for c in entry.citations {
+            if n==8 {break;} n+=1;
+            if !mcp_path_allowed(ws,c.path) || c.start_line==0 {continue;}
+            if let ok(repo)=mcp_repo(ws,c.repository) {
+                if let ok(excerpt)=mcp_file_excerpt(repo,c.path,c.start_line,c.end_line,8192) {
+                    let safe=if mcp_redaction_enabled(ws)? {mcp_sanitize(excerpt.content).content} else {excerpt.content};
+                    restored=text_join([restored,"\n",c.repository,"/",c.path,":",int_text(c.start_line),"-",int_text(c.end_line),"\n",safe,"\n"],"");
+                }
+            }
+            if text.byte_len(restored)>=20000 {break;}
+        }
+        return ok(restored);
+    }
+    return ok("");
+}

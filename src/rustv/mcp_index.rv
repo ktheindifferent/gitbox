@@ -1,0 +1,519 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std fs;
+use std math;
+use std json;
+use std text;
+use std time;
+use std regex;
+use std toml;
+use std bytes;
+use std encoding;
+use std git;
+use sdk gitbox_storage;
+
+json struct McpIndexSymbol(int line,text name,text kind,text signature);
+json struct McpIndexChunk(int start,int end,int token_count,map<text,int> frequencies,map<int,f32> semantic,text kind,option<text> symbol,list<text> risk_rules);
+json struct McpIndexedFile(text repository,text path,int size,text stamp,list<McpIndexChunk> chunks,list<McpIndexSymbol> symbols,list<McpSyntaxFact> syntax,list<McpIndexDependency> dependencies,list<text> packages,list<McpContract> contracts,list<McpExactFact> exact_facts,list<McpEngineeringFact> engineering_facts,bool limited,bool risk,option<int> total_chunks);
+json struct McpIndexCache(int version,int generated,map<text,McpIndexedFile> files);
+struct McpIndexRules(regex.Pattern definition,regex.Pattern go_method,regex.Pattern identifier);
+struct McpIndexLimits(int file_size,int files,int bytes,int chunks);
+json struct McpIndexStatus(text target,text cache_path,bool cache_exists,text hot_cache_path,bool hot_cache_exists,int hot_cache_bytes,option<text> cache_error,option<int> generated_unix_seconds,int repositories,int max_index_files,int max_index_bytes,int max_index_chunks,int cached_files,int current_files,int unchanged_files,int changed_or_new_files,int deleted_files,int budget_limited_files,int prompt_injection_files,text worktree_fingerprint);
+json struct McpIndexStats(McpIndexStatus status,int files,int chunks,int symbols,int edges,int rebuilt,int reused,int skipped_budget,int elapsed_ms,map<text,McpIndexedFile> entries,McpIndexSummary report);
+
+json struct McpIndexBudget(int max_index_files,int max_index_bytes,int max_index_chunks);
+json struct McpIndexSummary(int repositories,int files,int chunks,int symbols,int utf8_bytes,McpIndexBudget limits,int skipped_large,int skipped_binary,int skipped_sensitive,int skipped_excluded,int skipped_budget,int unreadable,int reused_files,int rebuilt_files,int prompt_injection_files,bool cache_loaded,bool cache_persisted,option<text> cache_write_error,text cache_path,int generated_unix_seconds,option<text> source_fingerprint,int elapsed_ms);
+fn mcp_index_summary(McpIndexStats stats) -> result<json.Value> {return json.value(stats.report);}
+
+fn mcp_index_limit(json.Value config,text key,int fallback) -> int {
+    if let some(field)=json.get(config,key) {if let some(n)=json.int(field) {return n;}}
+    return fallback;
+}
+fn mcp_index_limits(McpWorkspace ws) -> McpIndexLimits {
+    return McpIndexLimits(mcp_index_limit(ws.config,"max_file_bytes",2097152),mcp_index_limit(ws.config,"max_index_files",25000),mcp_index_limit(ws.config,"max_index_bytes",268435456),mcp_index_limit(ws.config,"max_index_chunks",250000));
+}
+fn mcp_index_share(int remaining,int count) -> int {
+    if remaining==0 {return 0;}
+    return 1+(remaining-1)/count;
+}
+fn mcp_index_cache_path(McpWorkspace ws) -> result<path> {
+    let identity=encoding.sha256(encoding.bytes(json.encode_record([fs.display(ws.target),json.encode(ws.config)])?));
+    return ok(fs.join(fs.join(mcp_cache_base(),"gitbox/mcp/rustv"),text_join([identity,".json.zst"],"")));
+}
+fn mcp_read_index(path file) -> result<McpIndexCache> {
+    return json.read_zstd(file,536870912,1073741824);
+}
+json struct McpHotIndex(int version,text identity,McpIndexStats index);
+fn mcp_hot_path(path cache_file) -> result<path> {return fs.sibling(cache_file,"",".hot.zst");}
+fn mcp_hot_size(path hot) -> option<int> {
+    if let some(parent)=fs.parent(hot) {
+        if let some(name)=fs.file_name(hot) {
+            if let ok(info)=fs.scoped_file_info(parent,fs.display(name)) {return some(info.size);}
+        }
+    }
+    return none();
+}
+fn mcp_hot_index(McpWorkspace ws,path cache,option<text> shard_identity,int max_size) -> result<option<McpIndexStats>> {
+    let hot=mcp_hot_path(cache)?;
+    if let some(size)=mcp_hot_size(hot) {if size>max_size {return ok(none());}}
+    else {return ok(none());}
+    let saved: McpHotIndex=json.read_zstd(hot,max_size,1073741824)?;
+    let id=if let some(shard)=shard_identity {shard} else {mcp_workspace_identity(ws)?};
+    if saved.version!=mcp_index_version() || id!=saved.identity {return ok(none());}
+    if saved.index.report.source_fingerprint!=some(mcp_source_generation_timed(ws,shard_identity,if max_size<=16777216 {2000} else {20000})?) {
+        stderr("[gitbox-mcp] ready segment is stale; rebuilding in background");return ok(none());
+    }
+    return ok(some(saved.index));
+}
+fn mcp_index_priority(text relative) -> int {
+    let lower=text.ascii_lower(relative);
+    let parts=text_split(lower,"/");
+    let name=parts[list_len(parts)-1];
+    let ext=text.last_segment(name,".");
+    if cli_one_of(name,["cargo.toml","package.json","pyproject.toml","requirements.txt","go.mod","pom.xml","build.gradle","build.gradle.kts","composer.json","gemfile"]) {return 0;}
+    if cli_one_of(name,["compile_commands.json","codeowners","junit.xml","test-results.xml","lcov.info","bom.json","sbom.json"]) || cli_one_of(ext,["sarif","lsif","scip"]) || text.ends_with(name,".sarif.json") || text.ends_with(name,".scip.json") || text.ends_with(name,".lsif.json") {return 1;}
+    for part in parts {if cli_one_of(part,["src","source","app","apps","lib","libs","crates","packages"]) {return 1;}}
+    if list_len(parts)==1 && cli_one_of(ext,["c","cc","cpp","cs","go","h","hpp","java","js","jsx","kt","kts","php","py","rb","rs","scala","swift","ts","tsx"]) {return 1;}
+    if text.starts_with(name,"readme") || cli_one_of(ext,["graphql","md","mdx","proto","yaml","yml"]) {return 2;}
+    for part in parts {if cli_one_of(part,["api","docs","doc","design","schemas","schema","spec"]) {return 2;}}
+    for part in parts {if cli_one_of(part,["test","tests","example","examples","integration","e2e"]) {return 3;}}
+    for part in parts {if cli_one_of(part,["build","coverage","dist","generated","snapshots","third_party","vendor"]) {return 5;}}
+    return 4;
+}
+fn mcp_index_order(list<text> paths) -> list<text> {
+    let mut buckets=map<int,list<text>>();
+    for name in paths {
+        let priority=mcp_index_priority(name);
+        let mut group=option_unwrap_or(map_take(buckets,priority),list<text>());
+        push(group,name);put(buckets,priority,group);
+    }
+    let mut out=list<text>();
+    for rank in map_keys(buckets) {
+        if let some(group)=map_take(buckets,rank) {for name in group {push(out,name);}}
+    }
+    return out;
+}
+fn mcp_index_rules() -> result<McpIndexRules> {
+    let definition=regex.compile("^(?:(?:pub(?:\\([^)]*\\))?|public|private|protected|internal|export|default|async|unsafe|extern|final|abstract|sealed|open|override|partial|data)\\s+)*(fn|def|function|func|fun|class|struct|enum|trait|interface|protocol|record|union|type|const|static|mod|module|impl|macro_rules!)\\s+[&*]*\\s*([_$\\p{Alphabetic}][_$\\p{Alphabetic}\\p{Number}]*)")?;
+    let go_method=regex.compile("^func \\([^)]*\\)\\s*([_$\\p{Alphabetic}][_$\\p{Alphabetic}\\p{Number}]*)")?;
+    let identifier=regex.compile("^[_$\\p{Alphabetic}][_$\\p{Alphabetic}\\p{Number}]*")?;
+    return ok(McpIndexRules(definition,go_method,identifier));
+}
+fn mcp_symbol_at(McpIndexRules rules,text content,int number) -> option<McpIndexSymbol> {
+    let mut s=text.trim(content);
+    if s=="" || text.byte_len(s)>4096 {return none();}
+    for marker in ["#",";","//","/*","*"] {if text.starts_with(s,marker) {return none();}}
+    if let some(rest)=text.strip_prefix(s,"static ") {
+        for prefix in ["fn ","function ","class ","struct ","async ","public ","private ","protected "] {
+            if text.starts_with(rest,prefix) {s=rest;break;}
+        }
+    }
+    if let some(groups)=regex.captures(rules.go_method,s) {return some(McpIndexSymbol(number,option_unwrap_or(groups[1],""),"method",mcp_cache_safe(text.truncate_utf8(text.trim(content),500))));}
+    if let some(groups)=regex.captures(rules.definition,s) {
+        let mut kind=option_unwrap_or(groups[1],"");
+        let name=option_unwrap_or(groups[2],"");
+        if cli_one_of(kind,["fn","def","function","func","fun"]) {kind="function";}
+        else if kind=="macro_rules!" {kind="macro";}
+        else if kind=="const" {kind="constant";}
+        else if kind=="mod" {kind="module";}
+        else if kind=="impl" {kind="implementation";}
+        return some(McpIndexSymbol(number,name,kind,mcp_cache_safe(text.truncate_utf8(text.trim(content),500))));
+    }
+    if let ok(parts)=text.split_once(s,"(") {
+        let left=text.trim_end(parts[0]);
+        for bad in ["=","!","?"] {if text_contains(left,bad) {return none();}}
+        let words=text.split_delimiters(left,"");
+        if list_len(words)==0 {return none();}
+        if cli_one_of(words[0],["if","for","while","match","switch","catch","return","assert","await","throw","new"]) {return none();}
+        let context=text.ends_with(s,"{") || text_contains(s," throws ") || text_contains(s," -> ");
+        if !context && (list_len(words)<2 || (!text.ends_with(s,")") && !text.ends_with(s,";"))) {return none();}
+        let mut candidate=words[list_len(words)-1];
+        while text.starts_with(candidate,"*") || text.starts_with(candidate,"&") {
+            candidate=option_unwrap_or(text.strip_prefix(candidate,"*"),option_unwrap_or(text.strip_prefix(candidate,"&"),candidate));
+        }
+        if let some(name)=regex.find(rules.identifier,text.last_segment(candidate,"::")) {return some(McpIndexSymbol(number,name,"function",mcp_cache_safe(text.truncate_utf8(text.trim(content),500))));}
+    }
+    return none();
+}
+fn mcp_analyze_index_file(McpIndexRules rules,text repo,text name,text raw,fs.ScopedFileInfo info,int available,bool scan_risk) -> McpIndexedFile {
+    let mut symbols=list<McpIndexSymbol>();
+    let mut boundaries=map<int,bool>();
+    put(boundaries,0,true);
+    let mut syntax_facts=mcp_syntax_facts(repo,name,raw);
+    let mut parsed_names=map<text,bool>();
+    for fact in syntax_facts {
+        if fact.relation=="definition" {
+            push(symbols,McpIndexSymbol(fact.start_line,fact.name,fact.kind,fact.signature));put(boundaries,fact.start_line-1,true);
+            put(parsed_names,text_join([int_text(fact.start_line),fact.name]," "),true);
+        }
+    }
+    let lines=text_split(raw,"\n");
+    let mut count=list_len(lines);
+    if lines[count-1]=="" {count-=1;}
+    let mut i=0;
+    while i<count {
+        let line=text.trim(lines[i]);
+        if let some(symbol)=mcp_symbol_at(rules,line,i+1) {
+            if let none()=map_get(parsed_names,text_join([int_text(i+1),symbol.name]," ")) {push(symbols,symbol);}
+            put(boundaries,i,true);
+        }
+        else if text.starts_with(line,"#") && !text.starts_with(line,"#!") && !text.starts_with(line,"#[") {
+            let mut title=line;
+            while text.starts_with(title,"#") {title=option_unwrap_or(text.strip_prefix(title,"#"),title);}
+            if text.trim(title)!="" {put(boundaries,i,true);}
+        }
+        i+=1;
+    }
+    let kinds=mcp_chunk_boundaries(symbols,lines);
+    let mut risk_rules=list<text>();
+    if scan_risk {risk_rules=await_rust(gitbox_storage.text_rules(name,raw));}
+    put(boundaries,count,true);
+    let keys=map_keys(boundaries);
+    let mut chunks=list<McpIndexChunk>();
+    let mut limited=false;
+    let mut boundary=0;
+    while boundary+1<list_len(keys) {
+        let mut start=keys[boundary];
+        let stop=keys[boundary+1];
+        let kind=option_unwrap_or(map_get(kinds,start),McpBoundary("module",none()));
+        while start<stop {
+            let end=if start+56<stop {start+56} else {stop};
+            let mut cursor=start;
+            while cursor<end {
+                if list_len(chunks)==available {limited=true;break;}
+                let mut size=0;let mut next=cursor;
+                while next<end {
+                    let total=size+text.byte_len(lines[next])+1;
+                    if next>cursor && total>65536 {break;}
+                    size=total;next+=1;
+                }
+                if let some(chunk)=mcp_make_chunk(repo,name,lines,cursor,next,kind,risk_rules) {push(chunks,chunk);}
+                if next==end {break;}
+                cursor=if next>cursor+8 {next-8} else {next};
+            }
+            if limited {break;}
+            if end==stop {break;}
+            start=end-8;
+        }
+        if limited {break;}
+        boundary+=1;
+    }
+    if limited {
+        let mut fitted=list<McpIndexSymbol>();
+        let last=if list_len(chunks)==0 {0} else {chunks[list_len(chunks)-1].end};
+        for symbol in symbols {if symbol.line<=last {push(fitted,symbol);}}
+        symbols=fitted;
+        let mut kept=list<McpSyntaxFact>();for fact in syntax_facts {if fact.start_line<=last {push(kept,fact);}}syntax_facts=kept;
+    }
+    let risk=list_len(risk_rules)>0 && list_len(chunks)>0;
+    return McpIndexedFile(repo,name,info.size,info.stamp,chunks,symbols,syntax_facts,mcp_index_dependencies(name,raw,lines),mcp_packages(name,raw,lines),mcp_contracts(repo,name,lines),mcp_extract_exact(repo,name,raw,lines),mcp_extract_engineering(repo,name,raw,lines),limited,risk,none());
+}
+
+fn mcp_dirty_path(text record) -> option<text> {
+    for prefix in ["? ","! "] {if let some(relative)=text.strip_prefix(record,prefix) {return some(relative);}}
+    let mut skips=if text.starts_with(record,"1 ") {8} else {if text.starts_with(record,"2 ") {9} else {if text.starts_with(record,"u ") {10} else {0}}};
+    if skips==0 {return none();}
+    let mut rest=record;
+    while skips>0 {
+        match text.split_once(rest," ") {
+            ok(pair) {rest=pair[1];}
+            err(reason) {return none();}
+        }
+        skips-=1;
+    }
+    if rest=="" {return none();}
+    return some(rest);
+}
+fn mcp_source_generation_timed(McpWorkspace ws,option<text> shard_identity,int timeout_ms) -> result<text> {
+    let mut parts=list<bytes>();
+    if let some(identity)=shard_identity {push(parts,encoding.bytes(identity));}
+    else {
+        push(parts,encoding.bytes(mcp_workspace_identity(ws)?));
+        let config=if fs.is_directory(ws.target)? {fs.join(ws.target,".gitbox-mcp.toml")} else {ws.target};
+        if let ok(raw)=fs.read_bounded(config,16777216) {push(parts,raw);}
+    }
+    for repo in ws.repositories {
+        push(parts,encoding.bytes(repo.name));
+        let mut dirty=list<text>();
+        if repo.artifact {
+            let mut count=0;
+            for relative in mcp_files(repo)? {if count>=250000 {break;}push(dirty,relative);count+=1;}
+        } else {
+            match git.status_v2(sdk_path(),repo.root,timeout_ms) {
+                ok(report) {
+                    push(parts,encoding.bytes(report));
+                    for record in text_split(report,encoding.text(hex"00")?) {if let some(relative)=mcp_dirty_path(record) {push(dirty,relative);}}
+                }
+                err(reason) {
+                    if timeout_ms<20000 {return err(reason);}
+                    // Source-tree compiler builds can run without the separately packaged Git engine.
+                    // Use the bundled libgit2 worktree and metadata in this configuration.
+                    let report=git.status_report(repo.root,67108864)?;
+                    if let some(head)=git.head_commit(repo.root) {push(parts,encoding.bytes(head));}
+                    push(parts,encoding.bytes(report.branch));
+                    for changed in report.changes {
+                        push(parts,encoding.bytes(json.encode_record([changed.code,option_unwrap_or(changed.path,""),option_unwrap_or(changed.previous,"")])?));
+                    }
+                    dirty=mcp_files(repo)?;
+                }
+            }
+        }
+        for relative in dirty {
+            if mcp_path_allowed(ws,relative) {
+                if let ok(info)=fs.scoped_file_info(repo.root,relative) {
+                    push(parts,encoding.bytes(relative));push(parts,encoding.u64_le(info.size));push(parts,encoding.u64_le(info.change_stamp));
+                }
+            }
+        }
+    }
+    return ok(encoding.sha1_parts(parts));
+}
+fn mcp_source_generation(McpWorkspace ws,option<text> shard_identity) -> result<text> {return mcp_source_generation_timed(ws,shard_identity,20000);}
+fn mcp_source_fingerprint(McpWorkspace ws) -> result<text> {return mcp_source_generation(ws,none());}
+fn mcp_index_version() -> int {return 7;}
+fn mcp_empty_index() -> McpIndexCache {return McpIndexCache(mcp_index_version(),0,map<text,McpIndexedFile>());}
+fn mcp_build_scoped_index(McpWorkspace ws,path cache_file,bool write,bool force,option<text> shard_identity) -> result<McpIndexStats> {
+    return mcp_build_controlled_index(ws,cache_file,write,force,shard_identity,none());
+}
+fn mcp_build_controlled_index(McpWorkspace ws,path cache_file,bool write,bool force,option<text> shard_identity,option<McpIndexControl> control) -> result<McpIndexStats> {
+    if write {mcp_index_progress(control,5.0f64,"Loading persistent index metadata")?;}
+    let started=time.unix_ms()?;
+    let shard=shard_identity!=none();
+    let global=mcp_index_limits(ws);
+    let limits=if shard {McpIndexLimits(global.file_size,mcp_index_limit(ws.config,"max_shard_files",15000),mcp_index_limit(ws.config,"max_shard_bytes",134217728),mcp_index_limit(ws.config,"max_shard_chunks",125000))} else {global};
+    if write {stderr(text_join(["[gitbox-mcp] building incremental retrieval index for ",int_text(list_len(ws.repositories))," repositories in ",fs.display(ws.target)],""));}
+    let fingerprint=mcp_source_generation(ws,shard_identity)?;
+    let cache_exists=fs.link_kind(cache_file)?=="file";
+    let mut old=mcp_empty_index();
+    let mut warning=none();
+    if cache_exists {
+        match mcp_read_index(cache_file) {
+            ok(cache) {if cache.version==mcp_index_version() {old=cache;} else {warning=some("unsupported RustV index version");}}
+            err(reason) {warning=some(reason);}
+        }
+    }
+    let mut source_cache=cache_file;
+    let mut source_exists=cache_exists;
+    if !cache_exists && !force {
+        let identity=if let some(id)=shard_identity {id} else {mcp_workspace_identity(ws)?};
+        let earlier=mcp_v10_path(identity);
+        if fs.link_kind(earlier)?=="file" {
+            match mcp_import_v10(earlier,identity,control) {
+                ok(imported) {
+                    if let some(cache)=imported {old=cache;source_cache=earlier;source_exists=true;}
+                }
+                err(reason) {mcp_check_request(control)?;warning=some(text_join(["failed to decode ",fs.display(earlier),": ",reason],""));}
+            }
+        }
+    }
+    if write && !force {if let some(reason)=warning {stderr(text_join(["[gitbox-mcp] ignoring unusable index cache: ",reason],""));}}
+    let mut generation=none();
+    if old.generated>0 {generation=some(old.generated);}
+    let mut old_files=old.files;
+    let old_count=list_len(map_keys(old_files));
+    let mut old_limited=0;
+    let mut old_risk=0;
+    for key in map_keys(old_files) {
+        if let some(file)=map_get(old_files,key) {
+            if file.limited {old_limited+=1;}
+            if file.risk {old_risk+=1;}
+        }
+    }
+    let rules=mcp_index_rules()?;
+    let scan=mcp_flag(mcp_member(ws.config,"security",json.parse("{}")?),"scan_prompt_injection",true)?;
+    let total_repos=list_len(ws.repositories);
+    let mut remaining_repos=total_repos;
+    let mut remaining_files=limits.files;
+    let mut remaining_bytes=limits.bytes;
+    let mut remaining_chunks=limits.chunks;
+    let mut current=0;
+    let mut unchanged=0;
+    let mut rebuilt=0;
+    let mut reused=0;
+    let mut chunks=0;
+    let mut symbols=0;
+    let mut edges=0;
+    let mut skipped_budget=0;
+    let mut skipped_large=0;let mut skipped_binary=0;
+    let mut skipped_sensitive=0;let mut skipped_excluded=0;let mut unreadable=0;
+    let mut indexed_bytes=0;let mut prompt_risk=0;let mut last_progress=time.unix_ms()?;
+    let mut files=map<text,McpIndexedFile>();
+    for repo in ws.repositories {
+        if write {mcp_index_progress(control,10.0f64+75.0f64*math.real(total_repos-remaining_repos)/math.real(total_repos),text_join(["Indexing repository ",repo.name],""))?;}
+        let file_quota=mcp_index_share(remaining_files,remaining_repos);
+        let byte_quota=mcp_index_share(remaining_bytes,remaining_repos);
+        let chunk_quota=mcp_index_share(remaining_chunks,remaining_repos);
+        let mut repo_files=0;
+        let mut repo_bytes=0;
+        let mut repo_chunks=0;
+        let mut paths=list<text>();
+        match mcp_files(repo) {
+            ok(values) {paths=values;}
+            err(reason) {if !write {return err(reason);} unreadable+=1;stderr(text_join(["[gitbox-mcp] skipping repository ",repo.name,": ",reason],""));continue;}
+        }
+        for relative in mcp_index_order(paths) {
+            mcp_check_request(control)?;
+            if let err(reason)=mcp_relative_path(relative) {continue;}
+            if mcp_sensitive(relative) {skipped_sensitive+=1;continue;}
+            if !mcp_collection_allows(ws,relative) {skipped_excluded+=1;continue;}
+            if mcp_binary_name(relative) {skipped_binary+=1;continue;}
+            let mut info_opt=none();
+            if let ok(value)=fs.scoped_file_info(repo.root,relative) {info_opt=some(value);}
+            if let some(info)=info_opt {
+                let scip=text.ends_with(text.ascii_lower(relative),".scip");
+                let file_limit=if scip && limits.file_size<67108864 {67108864} else {limits.file_size};
+                if info.size>file_limit {skipped_large+=1;continue;}
+                if repo_files>=file_quota || info.size>byte_quota-repo_bytes {skipped_budget+=1;continue;}
+                repo_files+=1;repo_bytes+=info.size;
+                let key=json.encode_record([repo.name,relative])?;
+                current+=1;
+                let mut previous=map_take(old_files,key);
+                let mut accepted=none();
+                let available=chunk_quota-repo_chunks;
+                if let some(entry)=previous {
+                    if entry.size==info.size && (entry.stamp==info.stamp || entry.stamp==mcp_v10_stamp(info.change_stamp)) {
+                        unchanged+=1;
+                        if !force && write {
+                            if let some(fitted)=mcp_fit_index_file(entry,available) {
+                                let mut verified=fitted;verified.stamp=info.stamp;accepted=some(verified);
+                            }
+                        }
+                    }
+                }
+                if !write {continue;}
+                if available==0 {
+                    put(files,key,McpIndexedFile(repo.name,relative,info.size,info.stamp,list<McpIndexChunk>(),list<McpIndexSymbol>(),list<McpSyntaxFact>(),list<McpIndexDependency>(),list<text>(),list<McpContract>(),list<McpExactFact>(),list<McpEngineeringFact>(),true,false,some(18446744073709551615)));
+                    skipped_budget+=1;continue;
+                }
+                if let some(entry)=accepted {reused+=1;}
+                else {
+                    match fs.read_scoped_regular(repo.root,relative,file_limit) {
+                        ok(data) {
+                            if scip {
+                                match mcp_binary_scip(repo.name,relative,data) {
+                                    ok(facts) {
+                                        accepted=some(McpIndexedFile(repo.name,relative,info.size,info.stamp,list<McpIndexChunk>(),list<McpIndexSymbol>(),list<McpSyntaxFact>(),list<McpIndexDependency>(),list<text>(),list<McpContract>(),facts,list<McpEngineeringFact>(),false,false,none()));rebuilt+=1;
+                                    }
+                                    err(reason) {unreadable+=1;stderr(text_join(["gitbox mcp: skipped invalid SCIP index ",relative,": ",reason],""));continue;}
+                                }
+                            } else {
+                            let prefix=if bytes.len(data)>8192 {bytes.index_range(data,0,some(8192),false)} else {data};
+                            if bytes.contains_any(prefix,hex"00") {skipped_binary+=1;continue;}
+                            if let ok(raw)=encoding.text(data) {
+                                accepted=some(mcp_analyze_index_file(rules,repo.name,relative,raw,info,available,scan));
+                                rebuilt+=1;
+                            } else {skipped_binary+=1;}
+                            }
+                        }
+                        err(reason) {unreadable+=1;}
+                    }
+                }
+                if let some(entry)=accepted {
+                    let added=list_len(entry.chunks);
+                    repo_chunks+=added;chunks+=added;symbols+=list_len(entry.symbols);edges+=list_len(entry.dependencies);
+                    if entry.limited {skipped_budget+=1;}
+                    if entry.risk {prompt_risk+=1;}
+                    indexed_bytes+=entry.size;put(files,key,entry);
+                    let now=time.unix_ms()?;
+                    if now>=last_progress+2000 {
+                        stderr(text_join(["[gitbox-mcp] indexing: ",int_text(rebuilt+reused)," files, ",int_text(chunks)," chunks, ",int_text(indexed_bytes/1048576)," MiB"],""));
+                        last_progress=now;
+                    }
+                }
+            }
+        }
+        remaining_files-=repo_files;remaining_bytes-=repo_bytes;remaining_chunks-=repo_chunks;remaining_repos-=1;
+    }
+    let deleted=list_len(map_keys(old_files));
+    let count=reused+rebuilt;
+    let hot_file=mcp_hot_path(cache_file)?;let hot_bytes=mcp_hot_size(hot_file);
+    let mut status=McpIndexStatus(fs.display(ws.target),fs.display(source_cache),source_exists,fs.display(hot_file),hot_bytes!=none(),option_unwrap_or(hot_bytes,0),warning,generation,total_repos,limits.files,limits.bytes,limits.chunks,old_count,current,unchanged,current-unchanged,deleted,old_limited,old_risk,fingerprint);
+    let mut cache_error=none();
+    let ended=time.unix_ms()?;
+    let elapsed=if ended<started {0} else {ended-started};
+    if write {
+        if count==0 {return err("repositories contained no readable, non-sensitive UTF-8 files to index");}
+        let resolved=if shard {ws} else {mcp_workspace_open(ws.target)?};
+        if mcp_source_generation(resolved,shard_identity)?!=fingerprint {return err("repository sources changed while indexing; retry after edits settle");}
+        mcp_index_progress(control,90.0f64,"Resolving repository dependencies and contracts")?;
+        stderr(text_join(["[gitbox-mcp] index ready: ",int_text(total_repos)," repositories, ",int_text(count)," files (",int_text(reused)," reused, ",int_text(rebuilt)," rebuilt), ",int_text(chunks)," chunks, ",int_text(symbols)," symbols, ",int_text(edges)," graph edges, ",int_text(indexed_bytes/1048576)," MiB in ",mcp_index_seconds(elapsed),"s (skipped: ",int_text(skipped_large)," large, ",int_text(skipped_binary)," binary, ",int_text(skipped_sensitive)," sensitive, ",int_text(skipped_excluded)," excluded, ",int_text(skipped_budget)," budget, ",int_text(unreadable)," unreadable)"],""));
+        if force || old.generated==0 || rebuilt>0 || deleted>0 {
+            let payload=McpIndexCache(mcp_index_version(),ended/1000,files);
+            if let err(reason)=json.store_zstd(cache_file,payload,536870912,1073741824) {cache_error=some(reason);stderr(text_join(["[gitbox-mcp] warning: ",reason],""));}
+            if cache_error==none() {source_cache=cache_file;status.cache_path=fs.display(cache_file);}
+        } else {stderr("[gitbox-mcp] persistent index unchanged; skipped cache rewrite");}
+    }
+    if write {mcp_index_progress(control,98.0f64,"Published persistent index cache")?;}
+    let summary=McpIndexSummary(total_repos,count,chunks,symbols,indexed_bytes,McpIndexBudget(limits.files,limits.bytes,limits.chunks),skipped_large,skipped_binary,skipped_sensitive,skipped_excluded,skipped_budget,unreadable,reused,rebuilt,prompt_risk,!force && old.generated>0,write && cache_error==none(),cache_error,fs.display(source_cache),ended/1000,some(fingerprint),elapsed);
+    let mut stats=McpIndexStats(status,count,chunks,symbols,edges,rebuilt,reused,skipped_budget,elapsed,files,summary);
+    if write {
+        let identity=if let some(id)=shard_identity {id} else {mcp_workspace_identity(ws)?};
+        if let err(reason)=json.store_zstd(hot_file,McpHotIndex(mcp_index_version(),identity,stats),536870912,1073741824) {
+            stderr(text_join(["[gitbox-mcp] warning: ",reason],""));stats.report.cache_write_error=some(reason);
+        }
+    }
+    return ok(stats);
+}
+
+fn mcp_build_index(McpWorkspace ws,path file,bool write,bool force) -> result<McpIndexStats> {
+    return mcp_build_scoped_index(ws,file,write,force,none());
+}
+fn mcp_index_stats(McpWorkspace ws,bool force) -> result<McpIndexStats> {return mcp_index_controlled_stats(ws,force,none());}
+fn mcp_index_controlled_stats(McpWorkspace ws,bool force,option<McpIndexControl> control) -> result<McpIndexStats> {
+    let file=mcp_index_cache_path(ws)?;
+    let base=option_unwrap_or(fs.parent(file),path("."));
+    let created=fs.create_dirs(base)?;
+    let guard=fs.lock(fs.sibling(file,"",".lock")?)?;
+    return mcp_build_controlled_index(ws,file,true,force,none(),control);
+}
+fn mcp_post_sync_index(path target) -> result<bool> {
+    let ws=mcp_workspace_open(target)?;
+    if list_len(ws.repositories)==0 {return ok(false);}
+    let stats=mcp_index_stats(ws,false)?;
+    stderr(text_join(["[gitbox-mcp] post-sync index ready: ",int_text(stats.files)," files (",int_text(stats.reused)," reused, ",int_text(stats.rebuilt)," rebuilt)"],""));
+    return ok(true);
+}
+fn mcp_index_seconds(int milliseconds) -> text {
+    let rounded=(milliseconds+5)/10;
+    let digits=int_text(rounded%100);
+    return text_join([int_text(rounded/100),".",if rounded%100<10 {"0"} else {""},digits],"");
+}
+fn mcp_index(path target,bool force) -> result<int> {
+    let ws=mcp_workspace_open(target)?;
+    if list_len(ws.repositories)==0 {return err(text_join(["no Git repositories were found for",fs.display(ws.target)]," "));}
+    let stats=mcp_index_stats(ws,force)?;
+    print(text_join(["Indexed ",int_text(stats.status.repositories)," repositories, ",int_text(stats.files)," files, ",int_text(stats.chunks)," chunks, ",int_text(stats.symbols)," symbols, and ",int_text(stats.edges)," dependency edges (",int_text(stats.reused)," reused, ",int_text(stats.rebuilt)," rebuilt, ",int_text(stats.skipped_budget)," budget-limited) in ",mcp_index_seconds(stats.elapsed_ms),"s.\nCache: ",stats.status.cache_path],""));
+    return ok(0);
+}
+fn mcp_status(path target,bool as_json) -> result<int> {
+    let ws=mcp_workspace_open(target)?;
+    let stats=mcp_build_index(ws,mcp_index_cache_path(ws)?,false,false)?;
+    let status=stats.status;
+    if as_json {print(json.encode_record_pretty(status)?);return ok(0);}
+    print(text_join(["Gitbox MCP index for ",status.target,"\nRepositories: ",int_text(status.repositories),"\nCache: ",status.cache_path," (",if status.cache_exists {"present"} else {"missing"},")"],""));
+    if let some(reason)=status.cache_error {print(text_join(["Cache warning:",reason]," "));}
+    print(text_join(["Hot segment: ",if status.hot_cache_exists {"present"} else {"missing"}," (",int_text(status.hot_cache_bytes/1048576)," MiB)"],""));
+    print(text_join(["Files: ",int_text(status.current_files)," current, ",int_text(status.unchanged_files)," unchanged, ",int_text(status.changed_or_new_files)," changed/new, ",int_text(status.deleted_files)," deleted, ",int_text(status.budget_limited_files)," budget-limited"],""));
+    print(text_join(["Limits: ",int_text(status.max_index_files)," files, ",int_text(status.max_index_bytes)," UTF-8 bytes, ",int_text(status.max_index_chunks)," chunks"],""));
+    print(text_join(["Prompt-injection risk labels: ",int_text(status.prompt_injection_files)," file(s)\nWorktree fingerprint: ",status.worktree_fingerprint],""));
+    return ok(0);
+}
+
+fn mcp_watch(path target,int interval) -> result<int> {
+    let mut ws=mcp_workspace_open(target)?;
+    let initial=mcp_index_stats(ws,false)?;
+    let mut fingerprint=initial.status.worktree_fingerprint;
+    let mut cache=initial.status.cache_path;
+    stderr(text_join(["[gitbox-mcp] watching ",fs.display(ws.target)," every ",int_text(interval),"s; press Ctrl-C to stop"],""));
+    while true {
+        sleep(interval*1000);
+        ws=mcp_workspace_open(target)?;
+        let cache_file=mcp_index_cache_path(ws)?;
+        if mcp_source_fingerprint(ws)?!=fingerprint || fs.display(cache_file)!=cache {
+            stderr("[gitbox-mcp] local change detected; refreshing index");
+            let fresh=mcp_index_stats(ws,false)?;
+            fingerprint=fresh.status.worktree_fingerprint;
+            cache=fresh.status.cache_path;
+        }
+    }
+    return ok(0);
+}

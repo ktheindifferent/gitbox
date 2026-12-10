@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use sdk gitbox_storage;
+use std bytes;
+use std document;
+use std time;
+use std encoding;
+use std fs;
+use std git;
+use std json;
+use std parquet;
+use std text;
+
+json struct SourceFile(text content_id, text file_path, text content, int size_bytes, text language, bool is_vendor, bool is_generated);
+json struct DatasetRow(text schema_version, text source, text provider, text source_name, text repo_path, json.Value repo_id, text commit_id, text api_metadata_json, int num_files, int total_size_bytes, int excluded_files, text filter_profile, list<SourceFile> files);
+
+fn dataset_schema() -> list<parquet.Field> {
+    let item = parquet.record("item",[
+        parquet.utf8("content_id",false),parquet.utf8("file_path",false),parquet.large_utf8("content",false),
+        parquet.int64("size_bytes",false),parquet.utf8("language",false),
+        parquet.boolean("is_vendor",false),parquet.boolean("is_generated",false)],false);
+    return [parquet.utf8("schema_version",false),parquet.utf8("source",false),parquet.utf8("provider",false),
+        parquet.utf8("source_name",false),parquet.utf8("repo_path",false),parquet.int64("repo_id",true),
+        parquet.utf8("commit_id",false),parquet.utf8("api_metadata_json",false),parquet.int64("num_files",false),
+        parquet.int64("total_size_bytes",false),parquet.int64("excluded_files",false),parquet.utf8("filter_profile",false),
+        parquet.large_list("files",item,false)];
+}
+fn file_language(map<text,text> languages, text name) -> text {
+    if name == "dockerfile" {return "Dockerfile";}
+    if name == "makefile" {return "Makefile";}
+    let parts = text_split(name,".");
+    if list_len(parts) > 1 {
+        match map_get(languages,parts[list_len(parts)-1]) {some(lang) {return lang;} none() {}}
+    }
+    return "";
+}
+struct BinaryCandidate(text path, text oid, text language, bool vendor, bool generated);
+fn dataset_profile(bool compress, bool documents, bool binaries) -> result<text> {
+    if !documents && !binaries {return ok(if compress {"code-only-v1"} else {"source-v1"});}
+    let mode=if compress {"code"} else {"text"};
+    if !documents {return ok(text_join([mode,"-binary-synopsis-v1"],""));}
+    let kind=if binaries {"-documents-binary-v1-"} else {"-documents-v1-"};
+    return ok(text_join([mode,kind,document.profile(sdk_path())?],""));
+}
+json struct DatasetMetadata(text source,text provider,text source_name,text repo_path,text api_metadata_json);
+json struct DatasetOptions(bool compress,bool extract_documents,bool extract_binaries,ResearchPolicy research);
+fn write_dataset(path source, path destination, text api, text provider, text source_name, text full_name, text metadata, bool compress, bool extract_documents, bool binaries, ResearchPolicy research) -> result<DatasetOutcome> {
+    let origin=DatasetMetadata(api,provider,source_name,full_name,metadata);
+    let options=DatasetOptions(compress,extract_documents,binaries,research);
+    return export_dataset(source,destination,origin,options);
+}
+fn write_dataset_with_options(path source,path destination,DatasetMetadata origin,DatasetOptions options) -> result<DatasetOutcome> {
+    let outcome=export_dataset(source,destination,origin,options)?;
+    match outcome.receipt {
+        some(filtered) {let removed=await_rust(gitbox_storage.remove_filtered_output(destination))?;}
+        none() {}
+    }
+    return ok(outcome);
+}
+fn export_dataset(path source,path destination,DatasetMetadata origin,DatasetOptions options) -> result<DatasetOutcome> {
+    let metadata=origin.api_metadata_json;
+    let compress=options.compress;
+    let extract_documents=options.extract_documents;
+    let binaries=options.extract_binaries;
+    let research=options.research;
+    if bytes.len(encoding.bytes(metadata)) > 8388608 {return err("provider metadata exceeds 8 MiB");}
+    let info = json.parse(metadata)?;
+    let mut repo_id = json.parse("null")?;
+    match json.get(info,"id") {some(id) {if json.is_i64(id) {repo_id=id;}} none() {}}
+    let clean = json.encode(json.redact_keys(info,["email","token","password","secret","authorization","authentication","credential"],["auth"]));
+    let repo = git.open(source)?;
+    let limits = git.limits(250000,128,4096,67108864,33554432,67108864);
+    let snapshot = git.bounded_head(repo,limits)?;
+    let policy = archive_policy();
+    let languages = language_map();
+    let mut files = list<SourceFile>();
+    let mut size = 0;
+    let base=dataset_profile(compress,extract_documents,binaries)?;
+    let profile=if base=="source-v1" && research.minimum==0 && !research.dangerous {"all-text-v1"} else {research_profile(research,base)};
+    let sdk=sdk_path();
+    let mut candidates=list<BinaryCandidate>();
+    let mut scan_bytes=0;
+    let mut deadline = 0;
+    let mut conversions=ConversionStats(0,0,map<text,int>(),0);
+    for convert in [false,true] {
+        if convert && !extract_documents {break;}
+        for entry in snapshot.entries {
+            if !entry.valid || (entry.mode != 33188 && entry.mode != 33261) {continue;}
+            let parts = text_split(text.ascii_lower(entry.path),"/");
+            let name = parts[list_len(parts)-1];
+            let suffixes = text_split(name,".");
+            let ext = if list_len(suffixes)>1 {suffixes[list_len(suffixes)-1]} else {""};
+            let kind = document_language(entry.path);
+            if convert != (extract_documents && kind != "") {continue;}
+            let mut vendor = false;
+            let mut artifact_dir = false;
+            for part in parts {
+                match map_get(policy.dirs,part) {some(found) {artifact_dir=true;} none() {}}
+                if part == "vendor" || part == "vendors" || part == "node_modules" {vendor=true;}
+            }
+            let generated = artifact_dir || generated_filename(name);
+            if compress {
+                if generated || text.ends_with(name,".lock") {continue;}
+                match map_get(policy.locks,name) {some(lock) {continue;} none() {}}
+                match map_get(policy.extensions,ext) {
+                    some(artifact) {if !convert && (!binaries || !gitbox_storage.binary_allowed(entry.path)) {continue;}}
+                    none() {}
+                }
+            }
+            let length=git.blob_size(repo,entry.oid)?;
+            if length>67108864 {
+                if convert {conversions=document_failed(conversions,"input_too_large");}
+                continue;
+            }
+            let mut language=file_language(languages,name);
+            let can_queue=binaries && !convert && list_len(candidates)<1024 && length+scan_bytes<=536870912;
+            let candidate=BinaryCandidate(entry.path,entry.oid,language,vendor,generated);
+            if !convert && length>5242880 {
+                if can_queue {push(candidates,candidate);scan_bytes=scan_bytes+length;}
+                continue;
+            }
+            if convert && size>=268435456 {continue;}
+            let data=git.blob(repo,entry.oid)?;
+            let mut content="";
+            if convert {
+                if is_git_lfs_pointer(data) {conversions=document_failed(conversions,"git_lfs_pointer");continue;}
+                let now = time.monotonic_ms();
+                if deadline == 0 {deadline=now+300000;}
+                if now>=deadline {conversions=document_failed(conversions,"repository_timeout");continue;}
+                match document.extract_for(sdk,ext,data,deadline-now) {
+                    ok(raw) {
+                        let cleaned = text.clean_lines(raw,2);
+                        if text.nonspace_count(cleaned)<32 || text.alnum_count(cleaned)<8 {
+                            conversions=document_failed(conversions,"no_useful_text");continue;
+                        }
+                        content=text_join([cleaned,"\n"],"");
+                    }
+                    err(reason) {conversions=document_failed(conversions,document_error_category(reason));continue;}
+                }
+                language=kind;
+            } else {
+                if !is_training_text(data) {
+                    if can_queue {push(candidates,candidate);scan_bytes=scan_bytes+length;}
+                    continue;
+                }
+                if length+size>268435456 {continue;}
+                content=encoding.text(data)?;
+            }
+            let retained=encoding.bytes(content);
+            let amount=bytes.len(retained);
+            if size+amount>268435456 {continue;}
+            if convert {conversions.documents+=1;}
+            push(files,SourceFile(encoding.sha1(retained),entry.path,content,amount,language,vendor,generated));
+            size=size+amount;
+        }
+    }
+    let mut synopsis_bytes=0;
+    for candidate in candidates {
+        let data=git.blob(repo,candidate.oid)?;
+        match await_rust(gitbox_storage.summarize(candidate.path,candidate.oid,data,candidate.language)) {
+            some(summary) {
+                let retained=encoding.bytes(summary.content);
+                let amount=bytes.len(retained);
+                if synopsis_bytes+amount>33554432 || size+amount>268435456 {continue;}
+                push(files,SourceFile(encoding.sha1(retained),candidate.path,summary.content,amount,summary.language,candidate.vendor,candidate.generated));
+                synopsis_bytes=synopsis_bytes+amount;
+                conversions.binaries+=1;
+                size=size+amount;
+            }
+            none() {}
+        }
+    }
+    let included = list_len(files);
+    let excluded = list_len(snapshot.entries) - included;
+    let row = DatasetRow("gitbox.parquet.v1",origin.source,origin.provider,origin.source_name,origin.repo_path,repo_id,snapshot.commit,clean,included,size,excluded,profile,files);
+    let stats=ArchiveStats(snapshot.commit,included,excluded,size);
+    let receipt=inspect_dataset(research,row)?;
+    match receipt {some(filtered) {return ok(DatasetOutcome(stats,some(filtered),conversions));} none() {}}
+    let written = parquet.write_with_mode(destination,dataset_schema(),[json.encode_record(row)?],export_file_mode())?;
+    return ok(DatasetOutcome(stats,none(),conversions));
+}
+fn document_error_category(text error) -> text {
+    if text_contains(error,"signature differs") {return "type_mismatch";}
+    if text_contains(error,"cannot find SDK document engines") || text_contains(error,"cannot start bundled document sandbox") {return "missing_tool";}
+    let category = document_failure_category(error);
+    if category == "extraction_error" && text_contains(error, "UTF-8") {return "no_useful_text";}
+    return category;
+}
+fn dataset_command(list<path> arguments) -> result<int> {
+    let count = list_len(arguments);
+    if count < 8 || count > 11 {return err("usage: gitbox dataset REPOSITORY OUTPUT API_URL PROVIDER SOURCE_NAME REPO_PATH METADATA_JSON_FILE [--compress] [--extract-documents] [--extract-binaries]");}
+    let mut compress = false;
+    let mut documents = false;
+    let mut binaries = false;
+    let mut i = 8;
+    while i < count {
+        let flag = path_text(arguments[i])?;
+        if flag == "--compress" {compress=true;} else if flag=="--extract-documents" {documents=true;} else if flag=="--extract-binaries" {binaries=true;} else {return err("unknown dataset option");}
+        i=i+1;
+    }
+    let metadata = encoding.text(fs.read_bounded(arguments[7],8388608)?)?;
+    let outcome = write_dataset(arguments[1],arguments[2],path_text(arguments[3])?,path_text(arguments[4])?,path_text(arguments[5])?,path_text(arguments[6])?,metadata,compress,documents,binaries,ResearchPolicy(0,false))?;
+    let stats=outcome.stats;
+    print(csv_row([stats.commit_id,int_text(stats.included_files),int_text(stats.excluded_files),int_text(stats.bytes)]));
+    return ok(0);
+}
+
+fn language_map() -> map<text,text> {
+    let mut lang = map<text,text>();
+    put(lang,"rs","Rust");
+    put(lang,"py","Python");
+    put(lang,"js","JavaScript");
+    put(lang,"mjs","JavaScript");
+    put(lang,"cjs","JavaScript");
+    put(lang,"ts","TypeScript");
+    put(lang,"tsx","TypeScript");
+    put(lang,"jsx","JavaScript JSX");
+    put(lang,"go","Go");
+    put(lang,"java","Java");
+    put(lang,"kt","Kotlin");
+    put(lang,"kts","Kotlin");
+    put(lang,"c","C");
+    put(lang,"h","C");
+    put(lang,"cc","C++");
+    put(lang,"cpp","C++");
+    put(lang,"cxx","C++");
+    put(lang,"hpp","C++");
+    put(lang,"cs","C#");
+    put(lang,"rb","Ruby");
+    put(lang,"php","PHP");
+    put(lang,"swift","Swift");
+    put(lang,"scala","Scala");
+    put(lang,"sh","Shell");
+    put(lang,"bash","Shell");
+    put(lang,"zsh","Shell");
+    put(lang,"sql","SQL");
+    put(lang,"html","HTML");
+    put(lang,"htm","HTML");
+    put(lang,"css","CSS");
+    put(lang,"scss","SCSS");
+    put(lang,"sass","SCSS");
+    put(lang,"md","Markdown");
+    put(lang,"markdown","Markdown");
+    put(lang,"json","JSON");
+    put(lang,"yaml","YAML");
+    put(lang,"yml","YAML");
+    put(lang,"toml","TOML");
+    put(lang,"xml","XML");
+    put(lang,"svg","SVG");
+    return lang;
+}
+
+json struct SnapshotIdentity(text schema_version, text source, text provider, text source_name, text repo_path, text commit_id, text export_profile);
+
+fn is_hex(text input, int length) -> bool {
+    let raw = encoding.bytes(input);
+    if bytes.len(raw) != length {return false;}
+    let mut i = 0;
+    while i < length {
+        let n = byte_at(raw,i);
+        if !(n >= 48 && n <= 57 || n >= 65 && n <= 70 || n >= 97 && n <= 102) {return false;}
+        i = i + 1;
+    }
+    return true;
+}
+fn normalized_profile(text input) -> result<text> {
+    let mut base=input;
+    if text_contains(input,"-research-v1-") {
+        match research_base_profile(input) {
+            some(value) {
+                if text_contains(value,"-research-v1-") {return err("invalid research profile");}
+                base=value;
+            }
+            none() {return err("invalid research profile");}
+        }
+    }
+    if base == "all-text-v1" {return ok("source-v1");}
+    for plain in ["source-v1","code-only-v1","code-binary-synopsis-v1","text-binary-synopsis-v1"] {
+        if base == plain {return ok(input);}
+    }
+    for prefix in ["code-documents-v1-","text-documents-v1-","code-documents-binary-v1-","text-documents-binary-v1-"] {
+        for caps in ["none","pdf","office","ebook","pdf-office","pdf-ebook","office-ebook","pdf-office-ebook"] {
+            let label = text_join([prefix,caps],"");
+            if base == label {return ok(input);}
+            let hashed = text_join([label,"-"],"");
+            if caps != "none" && text.starts_with(base,hashed) {
+                let segments = text_split(base,hashed);
+                if list_len(segments)==2 && is_hex(segments[1],12) {return ok(input);}
+            }
+        }
+    }
+    return err("unsupported filter profile");
+}
+fn snapshot_identity(path input) -> result<SnapshotIdentity> {
+    let row = parquet.required_text_row(input,["schema_version","source","provider","source_name","repo_path","commit_id","filter_profile"])?;
+    if row[0] != "gitbox.parquet.v1" || row[1] == "" || row[3] == "" || row[4] == "" {return err("invalid Parquet snapshot identity");}
+    if row[2] != "github" && row[2] != "gitlab" && row[2] != "gitea" {return err("unsupported provider");}
+    if !valid_snapshot_commit_id(row[5]) {return err("invalid snapshot commit");}
+    return ok(SnapshotIdentity(row[0],row[1],row[2],row[3],row[4],row[5],normalized_profile(row[6])?));
+}
+
+fn document_language(text name) -> text {
+    match document_kind_for_path(name) {
+        none() {return "";}
+        some(kind) {
+            match kind {
+                DocumentKind::Pdf {return "PDF text";}
+                DocumentKind::Word {return "Word document text";}
+                DocumentKind::OpenDocument {return "OpenDocument text";}
+                DocumentKind::RichText {return "Rich Text document";}
+                DocumentKind::Ebook {return "Ebook text";}
+            }
+        }
+    }
+}

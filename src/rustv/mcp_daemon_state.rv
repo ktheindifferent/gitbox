@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std fs;
+use std io;
+use std task;
+use std time;
+use std text;
+use std json;
+
+// Published snapshots never hold their daemon handle. Each generation owns fresh
+// caches, so an in-flight request can finish without refilling an invalidated cache.
+struct McpDaemonGeneration(McpWorkspace ws,option<text> stamp,McpRetrievalState retrieval,option<text> error);
+struct McpSharedDaemon(task.Slot<McpDaemonGeneration> current,task.Cache<io.LocalStream> sockets,task.Sender updates,task.Signals running);
+struct McpDaemonUpdates(McpSharedDaemon shared,task.Receiver updates);
+json struct McpUpdateRequest(option<text> repository,text reason);
+fn mcp_daemon_state(McpDaemonGeneration gen,McpSharedDaemon shared) -> McpRetrievalState {
+    let mut retrieval=gen.retrieval;retrieval.daemon=some(shared);return retrieval;
+}
+fn mcp_daemon_signal(McpSharedDaemon shared) -> result<unit> {
+    for key in task.cache_keys(shared.sockets) {
+        if let some(stream)=task.cache_peek(shared.sockets,key) {
+            spawn io.local_write_line(stream,"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/list_changed\",\"params\":{}}");
+        }
+    }
+    return ok(());
+}
+fn mcp_queue_change(McpSharedDaemon shared,option<text> name,text reason) -> bool {
+    if task.marked(shared.running,"shutdown") {return false;}
+    if let ok(raw)=json.encode_record(McpUpdateRequest(name,reason)) {
+        if let ok(sent)=task.send(shared.updates,raw) {return true;}
+    }
+    return false;
+}
+fn mcp_daemon_after_edit(McpSharedDaemon shared,option<text> repo) -> bool {
+    while true {
+        let snapshot=task.slot_read(shared.current);
+        if let some(gen)=snapshot.value {
+            let replaced=McpDaemonGeneration(gen.ws,gen.stamp,mcp_retrieval_state(gen.ws),gen.error);
+            if task.slot_publish(shared.current,snapshot.revision,replaced) {
+                let counted=mcp_metric_event(gen.ws,"invalidations");
+                return mcp_queue_change(shared,repo,"Codex PostToolUse edit");
+            }
+        } else {return false;}
+    }
+    return false;
+}
+fn mcp_daemon_refresh(McpSharedDaemon shared,bool event) -> result<unit> {
+    let before=task.slot_read(shared.current);
+    if let some(gen)=before.value {
+        if event {let counted=mcp_metric_event(gen.ws,"watcher");}
+        match mcp_workspace_open(gen.ws.target) {
+            err(reason) {
+                if gen.error!=some(reason) {
+                    task.slot_publish(shared.current,before.revision,McpDaemonGeneration(gen.ws,gen.stamp,gen.retrieval,some(reason)));
+                    stderr(text_join(["[gitbox-mcp] background freshness resolution failed: ",reason],""));
+                }
+            }
+            ok(ws) {
+                let stamp=mcp_source_fingerprint(ws)?;
+                let repos=json.encode_record(gen.ws.repositories)?!=json.encode_record(ws.repositories)?;
+                let invalid=gen.error!=none() || gen.stamp!=some(stamp) || repos || json.encode(gen.ws.config)!=json.encode(ws.config);
+                if invalid {
+                    if task.slot_publish(shared.current,before.revision,McpDaemonGeneration(ws,some(stamp),mcp_retrieval_state(ws),none())) {
+                        let counted=mcp_metric_event(ws,"invalidations");
+                        if repos {mcp_daemon_signal(shared)?;}
+                        let queued=mcp_queue_change(shared,none(),if event {"filesystem change"} else {"freshness scan"});
+                    }
+                }
+            }
+        }
+    }
+    return ok(());
+}
+fn mcp_daemon_watch(McpSharedDaemon shared) -> result<unit> {
+    let mut observer=none();
+    match fs.watcher() {
+        ok(watcher) {observer=some(watcher);}
+        err(reason) {stderr(text_join(["[gitbox-mcp] filesystem watcher unavailable: ",reason],""));}
+    }
+    let mut last_scan=time.monotonic_ms();
+    while !task.marked(shared.running,"shutdown") {
+        let snapshot=task.slot_read(shared.current);
+        if let some(gen)=snapshot.value {
+            let interval=mcp_index_limit(gen.ws.config,"freshness_interval_seconds",5)*1000;
+            let mut event=false;
+            if let some(watcher)=observer {
+                let mut recursive=gen.ws.roots;
+                for repo in gen.ws.repositories {
+                    push(recursive,repo.root);
+                    if !repo.artifact {if let ok(meta)=mcp_git_metadata(repo.root) {if let some(dir)=meta {push(recursive,dir);}}}
+                }
+                let mut shallow=list<path>();
+                if !fs.is_directory(gen.ws.target)? {if let some(parent)=fs.parent(gen.ws.target) {push(shallow,parent);}}
+                match fs.watch_paths(watcher,recursive,shallow) {
+                    ok(active) {if active {task.mark(shared.running,"watcher");} else {task.take_mark(shared.running,"watcher");}}
+                    err(reason) {stderr(text_join(["[gitbox-mcp] cannot watch workspace: ",reason],""));task.take_mark(shared.running,"watcher");}
+                }
+                event=fs.watch_change(watcher,if interval<1000 {interval} else {1000});
+            } else {sleep(if interval<1000 {interval} else {1000});}
+            if event || time.monotonic_ms()>=last_scan+interval {
+                if event {sleep(60);}
+                if let err(reason)=mcp_daemon_refresh(shared,event) {stderr(text_join(["[gitbox-mcp] background freshness scan failed: ",reason],""));}
+                last_scan=time.monotonic_ms();
+            }
+        } else {return ok(());}
+    }
+    return ok(());
+}
+fn mcp_daemon_updates(McpDaemonUpdates job) -> result<unit> {
+    while !task.marked(job.shared.running,"shutdown") {
+        let first=task.receive_timeout(job.updates,500);
+        if let some(raw)=first {
+            let mut requests=[raw];
+            while let some(extra)=task.receive_timeout(job.updates,350) {push(requests,extra);}
+            if task.marked(job.shared.running,"shutdown") {break;}
+            let snapshot=task.slot_read(job.shared.current);
+            if let some(gen)=snapshot.value {
+                if gen.error!=none() {continue;}
+                let mut reasons=map<text,bool>();let mut names=map<text,bool>();let mut all=false;
+                for raw_request in requests {
+                    let message: result<McpUpdateRequest> = json.decode(raw_request);
+                    if let ok(item)=message {
+                        put(reasons,item.reason,true);if let some(name)=item.repository {put(names,name,true);} else {all=true;}
+                    }
+                }
+                let mut selected=list<McpRepository>();for repo in gen.ws.repositories {if all || option_unwrap_or(map_get(names,repo.name),false) {push(selected,repo);}}
+                stderr(text_join(["[gitbox-mcp] refreshing local context after ",text_join(map_keys(reasons),", ")," (",if all {"all repositories"} else {text_join([int_text(list_len(selected))," repository shard(s)"],"")},")"],""));
+                for repo in selected {
+                    if task.slot_read(job.shared.current).revision!=snapshot.revision || task.marked(job.shared.running,"shutdown") {break;}
+                    if let err(reason)=mcp_load_shard(gen.ws,gen.retrieval,repo.name) {stderr(text_join(["[gitbox-mcp] background shard refresh failed for ",repo.name,": ",reason],""));}
+                }
+                if list_len(gen.ws.repositories)>0 && task.slot_read(job.shared.current).revision==snapshot.revision && !task.marked(job.shared.running,"shutdown") {
+                    if let err(reason)=mcp_global_index(gen.ws,gen.retrieval) {stderr(text_join(["[gitbox-mcp] background global refresh failed: ",reason],""));}
+                }
+            }
+        }
+    }
+    return ok(());
+}

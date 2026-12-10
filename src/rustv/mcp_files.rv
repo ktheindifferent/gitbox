@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std fs;
+use std text;
+use std json;
+use std url;
+use std glob;
+use std git;
+use std regex;
+use std bytes;
+use std encoding;
+use sdk gitbox_storage;
+
+json struct McpFileRow(text path,text resource_uri,text mime_type);
+json struct McpFileList(text repository,option<text> query,option<text> prefix,option<text> extension,int offset,int limit,int total,option<int> next_offset,list<McpFileRow> files);
+json struct McpExcerpt(text repository,text path,int start_line,int end_line,bool truncated,int redactions,list<text> prompt_injection_rules,text content);
+struct McpSanitized(text content,int count);
+
+fn mcp_relative_path(text name) -> result<unit> {
+    if name=="" {return err("path must not be empty");}
+    for part in text_split(name,"/") {
+        if part=="" || part=="." {return err("path must use normalized repository-relative components");}
+        if part==".." {return err("path must be repository-relative and cannot contain `..`");}
+        if text.has_control(part) {return err("path cannot contain control characters");}
+        if part==".git" || part==".gitbox" {return err("repository metadata paths are not available through MCP");}
+    }
+    return ok(());
+}
+fn mcp_extension(text name) -> text {
+    if let some(ext)=fs.extension(path(name)) {return text.ascii_lower(fs.display(ext));}
+    return "";
+}
+fn mcp_sensitive(text relative) -> bool {
+    for part in text_split(text.ascii_lower(relative),"/") {
+        if cli_one_of(part,[".env.example",".env.sample",".env.template"]) {continue;}
+        if text.starts_with(part,".env.") || cli_one_of(part,[".env",".netrc",".npmrc","id_rsa","id_ed25519","credentials.json","secrets.json"]) {return true;}
+        if cli_one_of(mcp_extension(part),["key","pem","p12","pfx","keystore"]) {return true;}
+    }
+    return false;
+}
+fn mcp_collection_allows(McpWorkspace ws,text relative) -> bool {
+    let include=option_unwrap_or(mcp_string_list(ws.config,"include"),list<text>());
+    let mut included=list_len(include)==0;
+    for pattern in include {if glob.matches_segments(pattern,relative) {included=true;break;}}
+    if !included {return false;}
+    for pattern in option_unwrap_or(mcp_string_list(ws.config,"exclude"),list<text>()) {if glob.matches_segments(pattern,relative) {return false;}}
+    if let some(security)=json.get(ws.config,"security") {
+        for fragment in option_unwrap_or(mcp_string_list(security,"sensitive_path_fragments"),list<text>()) {
+            if text_contains(text.ascii_lower(relative),text.ascii_lower(fragment)) {return false;}
+        }
+    }
+    return true;
+}
+fn mcp_string_list(json.Value value,text key) -> option<list<text>> {
+    if let ok(items)=mcp_strings(value,key) {return some(items);}
+    return none();
+}
+fn mcp_path_allowed(McpWorkspace ws,text relative) -> bool {
+    if let err(reason)=mcp_relative_path(relative) {return false;}
+    return !mcp_sensitive(relative) && mcp_collection_allows(ws,relative);
+}
+fn mcp_binary_name(text relative) -> bool {
+    return cli_one_of(mcp_extension(relative),["7z","a","avi","bin","bmp","bz2","class","db","dll","dylib","eot","exe","flac","gif","gz","ico","jar","jpeg","jpg","mkv","mov","mp3","mp4","o","ogg","otf","parquet","pdf","png","pyc","so","sqlite","sqlite3","tar","tiff","ttf","wav","webm","webp","woff","woff2","xz","zip","zst"]);
+}
+fn mcp_files(McpRepository repo) -> result<list<text>> {
+    if repo.artifact {return fs.walk_regular(repo.root,[".git",".hg",".svn","node_modules","target","vendor",".venv","__pycache__"],18446744073709551615);}
+    return git.working_files(repo.root);
+}
+fn mcp_files_below(McpWorkspace ws,McpRepository repo,int limit) -> result<list<text>> {
+    let mut result_files=list<text>();
+    for relative in mcp_files(repo)? {
+        if mcp_path_allowed(ws,relative) && !mcp_binary_name(relative) {
+            if let ok(info)=fs.scoped_file_info(repo.root,relative) {if info.size<=limit {push(result_files,relative);}}
+        }
+    }
+    return ok(result_files);
+}
+fn mcp_visible_files(McpWorkspace ws,McpRepository repo) -> result<list<text>> {
+    return mcp_files_below(ws,repo,2097152);
+}
+fn mcp_file_uri(text name,text relative) -> text {
+    let mut segments=list<text>();
+    for part in text_split(relative,"/") {push(segments,url.segment(part));}
+    return text_join(["gitbox://repository/",url.segment(name),"/file/",text_join(segments,"/")],"");
+}
+fn mcp_file_mime(text relative) -> text {
+    let ext=mcp_extension(relative);
+    if cli_one_of(ext,["md","mdx"]) {return "text/markdown";}
+    if cli_one_of(ext,["html","htm"]) {return "text/html";}
+    if cli_one_of(ext,["yml","yaml"]) {return "application/yaml";}
+    if cli_one_of(ext,["json","xml","toml"]) {return text_join(["application",ext],"/");}
+    if cli_one_of(ext,["css","csv"]) {return text_join(["text",ext],"/");}
+    return "text/plain";
+}
+fn mcp_list_files(McpWorkspace ws,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,["repository","query","prefix","extension","offset","limit"])?;
+    let name=mcp_required_text(args,"repository")?;
+    let repo=mcp_repo(ws,name)?;
+    let mut query=mcp_optional_text(args,"query")?;
+    if let some(original)=query {
+        if text.byte_len(original)>1024 {return err("query is too long; maximum is 1024 bytes");}
+        if text.has_control(original) {return err("query cannot contain control characters");}
+        query=some(text.ascii_lower(original));
+    }
+    let prefix=mcp_optional_text(args,"prefix")?;
+    if let some(p)=prefix {if text.byte_len(p)>4096 {return err("prefix is too long; maximum is 4096 bytes");} mcp_relative_path(p)?;}
+    let mut extension=mcp_optional_text(args,"extension")?;
+    if let some(e)=extension {
+        let mut stripped=text.ascii_lower(e);
+        while let some(rest)=text.strip_prefix(stripped,".") {stripped=rest;}
+        if !regex.is_match(regex.compile("^[a-z0-9+_-]{1,32}$")?,stripped) {return err("extension must contain 1-32 ASCII letters, digits, plus, hyphen, or underscore");}
+        extension=some(stripped);
+    }
+    let offset=option_unwrap_or(mcp_optional_int(args,"offset")?,0);
+    let limit=option_unwrap_or(mcp_optional_int(args,"limit")?,100);
+    if limit<1 || limit>500 {return err("limit must be between 1 and 500");}
+    let mut rows=list<McpFileRow>();
+    let mut shown=list<text>();
+    let mut total=0;
+    for relative in mcp_visible_files(ws,repo)? {
+        if let some(p)=prefix {if !text.starts_with(relative,p) {continue;}}
+        if let some(q)=query {if !text_contains(text.ascii_lower(relative),q) {continue;}}
+        if let some(e)=extension {if mcp_extension(relative)!=e {continue;}}
+        if total>=offset && list_len(rows)<limit {push(rows,McpFileRow(relative,mcp_file_uri(name,relative),mcp_file_mime(relative)));push(shown,relative);}
+        total+=1;
+    }
+    let mut next: option<int> = none();
+    if offset<total && list_len(rows)<total-offset {next=some(offset+list_len(rows));}
+    let message=if list_len(shown)==0 {text_join(["No readable files matched in repository ",text.debug_literal(name),"."],"")} else {text_join(["Readable files in ",name," (showing ",int_text(list_len(rows))," of ",int_text(total),", offset ",int_text(offset),"):\n",text_join(shown,"\n")],"")};
+    return mcp_success(message,json.value(McpFileList(name,query,prefix,extension,offset,limit,total,next,rows))?);
+}
+fn mcp_sanitize(text input) -> McpSanitized {
+    let mut lines=list<text>();
+    let mut count=0;
+    let mut private_key=false;
+    for raw in text_split(input,"\n") {
+        let line=option_unwrap_or(text.strip_suffix(raw,"\r"),raw);
+        if text_contains(line,"-----BEGIN ") && text_contains(line,"PRIVATE KEY-----") {
+            private_key=true;count+=1;push(lines,"[REDACTED PRIVATE KEY]");continue;
+        }
+        if private_key {if text_contains(line,"-----END ") && text_contains(line,"PRIVATE KEY-----") {private_key=false;} push(lines,"");continue;}
+        let mut assignment=false;
+        for marker in ["api_key","apikey","access_key","secret","password","passwd","private_key","auth_token","api_token","bearer_token","access_token","refresh_token","client_secret","signing_key","encryption_key","database_url","connection_string"] {
+            if text_contains(text.ascii_lower(line),marker) {assignment=true;break;}
+        }
+        if assignment {
+            let separator=if text_contains(line,"=") {"="} else {if text.starts_with(text.trim(line),"http") {""} else {":"}};
+            if separator!="" {if let ok(pair)=text.split_once(line,separator) {
+                let value=text.trim(pair[1]);
+                if text.byte_len(value)>=4 && !text_contains(value,"[REDACTED]") && !cli_one_of(value,["None","null","true","false","\"\"","''"]) {push(lines,text_join([pair[0],separator," [REDACTED]"],""));count+=1;continue;}
+            }}
+        }
+        let mut pieces=list<text>();
+        for token in text.split_delimiters(line,"\"'`()[]{},;") {
+            let word=text.trim_ascii_identifier(token,"_-.");
+            let mut secret=false;
+            for prefix in ["ghp_","gho_","ghu_","ghs_","github_pat_","glpat-","sk-live-","sk_test_","xoxb-","xoxp-","AKIA","ASIA"] {
+                if text.starts_with(word,prefix) && text.byte_len(word)>=text.byte_len(prefix)+8 {secret=true;break;}
+            }
+            if !secret && text.byte_len(word)>=48 && list_len(text_split(word,"."))==3 {
+                if let ok(pattern)=regex.compile("^[A-Za-z0-9_.-]+$") {secret=regex.is_match(pattern,word);}
+            }
+            if secret {push(pieces,"[REDACTED]");count+=1;} else {push(pieces,token);}
+        }
+        push(lines,text_join(pieces,""));
+    }
+    return McpSanitized(text_join(lines,"\n"),count);
+}
+fn mcp_read_file(McpWorkspace ws,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,["repository","path","start_line","end_line"])?;
+    let name=mcp_required_text(args,"repository")?;
+    let relative=mcp_required_text(args,"path")?;
+    let start=option_unwrap_or(mcp_optional_int(args,"start_line")?,1);
+    if start==0 {return err("start_line must be at least 1");}
+    let default_end=if start>18446744073709551416 {18446744073709551615} else {start+199};
+    let end=option_unwrap_or(mcp_optional_int(args,"end_line")?,default_end);
+    if end<start {return err("end_line must be greater than or equal to start_line");}
+    if end-start>=400 {return err("read_file returns at most 400 lines per call");}
+    let repo=mcp_repo(ws,name)?;
+    if !mcp_collection_allows(ws,relative) {return err(text_join(["path ",text.debug_literal(relative)," is excluded by the Gitbox MCP collection"],""));}
+    if !cli_one_of(relative,mcp_files(repo)?) {return err(text_join(["path ",text.debug_literal(relative)," is not a tracked or non-ignored worktree file in repository ",text.debug_literal(name)],""));}
+    let excerpt=mcp_file_excerpt(repo,relative,start,end,65536)?;
+    let original=excerpt.content;
+    let last=excerpt.end_line;
+    let truncated=excerpt.truncated;
+    let security=mcp_member(ws.config,"security",json.parse("{}")?);
+    let safe=if mcp_flag(security,"redact_secrets",true)? {mcp_sanitize(original)} else {McpSanitized(original,0)};
+    let mut rules=list<text>();
+    if mcp_flag(security,"scan_prompt_injection",true)? {rules=await_rust(gitbox_storage.text_rules(relative,original));}
+    let label=text_join([name,"/",relative,":",int_text(start),"-",int_text(last)],"");
+    stderr(text_join(["[gitbox-mcp] read",label]," "));
+    let suffix=if truncated {" (truncated)"} else {""};
+    return mcp_success(text_join([label,suffix,"\n",safe.content],""),json.value(McpExcerpt(name,relative,start,last,truncated,safe.count,rules,safe.content))?);
+}
+
+struct McpRawExcerpt(text content,int end_line,bool truncated);
+fn mcp_file_excerpt(McpRepository repo,text relative,int start,int end,int budget) -> result<McpRawExcerpt> {
+    mcp_relative_path(relative)?;
+    if mcp_sensitive(relative) {return err("refusing to read a likely credential or private-key file");}
+    if mcp_binary_name(relative) {return err("refusing to read a known binary file type");}
+    let info=fs.scoped_file_info(repo.root,relative)?;
+    if info.size>2097152 {return err("file exceeds the 2 MiB MCP read limit");}
+    let data=fs.read_scoped_regular(repo.root,relative,2097152)?;
+    let mut lines=list<text>();
+    let mut length=0;
+    let mut truncated=false;
+    let mut last=start-1;
+    for raw in bytes.line_range(data,start,end) {
+        let mut line="";
+        match encoding.text(raw) {ok(value) {line=value;} err(reason) {return err("file is not valid UTF-8 text: stream did not contain valid UTF-8");}}
+        if bytes.contains_any(raw,hex"00") {return err("file contains binary NUL bytes");}
+        let mut number=int_text(last+1);
+        while text.byte_len(number)<6 {number=text_join([" ",number],"");}
+        let rendered=text_join([number," | ",line,"\n"],"");
+        if length+text.byte_len(rendered)>budget {truncated=true;break;}
+        push(lines,rendered);length+=text.byte_len(rendered);last+=1;
+    }
+    if last<start {return err(text_join(["start_line",int_text(start),"is beyond the end of the file"]," "));}
+    if last<end && length>=budget {truncated=true;}
+    let original=text.trim_end(text_join(lines,""));
+    return ok(McpRawExcerpt(original,last,truncated));
+}

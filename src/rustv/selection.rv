@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std text;
+
+struct Selection(list<text> include_owner,list<text> exclude_owner,list<text> include_repo,list<text> exclude_repo);
+fn all_repos() -> Selection {
+    return Selection(list<text>(),list<text>(),list<text>(),list<text>());
+}
+fn add_pattern(Selection input, text key, text value) -> Selection {
+    let mut filters = input;
+    if key == "include_owner" {let mut values=filters.include_owner;push(values,value);filters.include_owner=values;}
+    else if key == "exclude_owner" {let mut values=filters.exclude_owner;push(values,value);filters.exclude_owner=values;}
+    else if key == "include_repo" {let mut values=filters.include_repo;push(values,value);filters.include_repo=values;}
+    else {let mut values=filters.exclude_repo;push(values,value);filters.exclude_repo=values;}
+    return filters;
+}
+fn wildcard(text pattern,text name) -> bool {
+    if !text_contains(pattern,"*") {return pattern==name;}
+    let parts=text_split(pattern,"*");
+    if !text.starts_with(name,parts[0]) || !text.ends_with(name,parts[list_len(parts)-1]) {return false;}
+    let mut remaining=name;
+    for part in parts {
+        if part=="" {continue;}
+        match text.split_once(remaining,part) {ok(halves) {remaining=halves[1];} err(reason) {return false;}}
+    }
+    return true;
+}
+fn any_pattern(list<text> patterns,text first,text second) -> bool {
+    for pattern in patterns {if wildcard(pattern,first) || wildcard(pattern,second) {return true;}}
+    return false;
+}
+fn selected_repo(Selection filters,text full_name) -> bool {
+    let pieces=text_split(full_name,"/");
+    let mut owners=list<text>();
+    let mut i=0;
+    while i+1<list_len(pieces) {push(owners,pieces[i]);i=i+1;}
+    let owner=text_join(owners,"/");
+    let name=pieces[i];
+    return (list_len(filters.include_owner)==0 || any_pattern(filters.include_owner,owner,owner))
+        && !any_pattern(filters.exclude_owner,owner,owner)
+        && (list_len(filters.include_repo)==0 || any_pattern(filters.include_repo,name,full_name))
+        && !any_pattern(filters.exclude_repo,name,full_name);
+}

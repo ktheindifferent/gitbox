@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std json;
+use std toml;
+use std text;
+use std bytes;
+use std encoding;
+use std regex;
+
+json struct McpIndexDependency(text name,int line,text kind);
+
+fn mcp_opaque_token(text value) -> bool {
+    if text.byte_len(value)>=32 {
+        let raw=encoding.bytes(value);
+        if bytes.contains_any(raw,encoding.bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")) && bytes.contains_any(raw,encoding.bytes("0123456789")) {
+            let mut distinct=map<int,bool>();let mut k=0;
+            while k<bytes.len(raw) {put(distinct,bytes.index(raw,k),true);k+=1;}
+            if list_len(map_keys(distinct))>=10 {return true;}
+        }
+    }
+    return false;
+}
+fn mcp_graph_name(text source) -> option<text> {
+    let mut value=text.trim(source);
+    for suffix in [";",",","'","\""] {value=option_unwrap_or(text.strip_suffix(value,suffix),value);}
+    for prefix in ["'","\"","node:"] {value=option_unwrap_or(text.strip_prefix(value,prefix),value);}
+    value=text_split(value,"#")[0];
+    if text.starts_with(value,"@") {
+        let parts=text_split(value,"/");
+        if list_len(parts)>=2 {value=text_join([parts[0],parts[1]],"/");}
+    } else {value=text_split(value,"::")[0];}
+    value=text.trim(value);
+    while text.starts_with(value,"./") {value=option_unwrap_or(text.strip_prefix(value,"./"),value);}
+    if value=="" || text.byte_len(value)>512 || text.has_control(value) || mcp_sanitize(value).count>0 {return none();}
+    if mcp_opaque_token(value) {return none();}
+    if let ok(parts)=text.split_once(value,"://") {
+        let authority=text_split(parts[1],"/")[0];
+        if text_contains(authority,"@") && text_contains(authority,":") {return none();}
+    }
+    return some(text.ascii_lower(value));
+}
+
+fn mcp_first_word(text raw,text delimiters) -> text {
+    let items=text.split_delimiters(text.trim(raw),delimiters);
+    if list_len(items)==0 {return "";}
+    return items[0];
+}
+
+fn mcp_quote_after(text line,text marker,text quote) -> option<text> {
+    if let ok(parts)=text.split_once(line,marker) {
+        if let ok(right)=text.split_once(parts[1],quote) {return some(right[0]);}
+    }
+    return none();
+}
+
+fn mcp_source_imports(text ext,text s) -> list<text> {
+    let mut found=list<text>();
+    if ext=="rs" {
+        if let some(value)=text.strip_prefix(s,"use ") {push(found,mcp_first_word(value,":;{"));}
+        else if let some(value)=text.strip_prefix(s,"extern crate ") {push(found,value);}
+    } else if ext=="py" || ext=="pyi" {
+        if let some(value)=text.strip_prefix(s,"from ") {push(found,mcp_first_word(value,""));}
+        else if let some(value)=text.strip_prefix(s,"import ") {for part in text_split(value,",") {push(found,mcp_first_word(part,""));}}
+    } else if cli_one_of(ext,["js","jsx","ts","tsx","mjs","cjs"]) {
+        for quote in ["'","\""] {
+            for prefix in [" from ","require(","import("] {
+                if let some(value)=mcp_quote_after(s,text_join([prefix,quote],""),quote) {push(found,value);}
+            }
+            let side=text_join(["import ",quote],"");
+            if text.starts_with(s,side) {if let some(value)=mcp_quote_after(s,side,quote) {push(found,value);}}
+        }
+    } else if ext=="go" {
+        let value=option_unwrap_or(text.strip_prefix(s,"import "),s);
+        if let ok(matched)=text.strip_edges(value,"\"","\"") {push(found,matched);}
+    } else if cli_one_of(ext,["java","kt","kts","cs"]) {
+        for prefix in ["import ","using "] {if let some(value)=text.strip_prefix(s,prefix) {push(found,value);}}
+    }
+    return found;
+}
+
+fn mcp_cargo_names(json.Value table) -> list<text> {
+    let mut names=list<text>();
+    if let some(keys)=json.keys(table) {
+        for key in keys {
+            if let some(value)=json.get(table,key) {
+                if cli_one_of(key,["dependencies","dev-dependencies","build-dependencies","workspace.dependencies"]) {
+                    if let some(items)=json.keys(value) {for dep in items {push(names,dep);}}
+                } else if let some(children)=json.keys(value) {for dep in mcp_cargo_names(value) {push(names,dep);}}
+            }
+        }
+    }
+    return names;
+}
+fn mcp_manifest_names(text filename,text raw) -> list<text> {
+    let mut names=list<text>();
+    if filename=="cargo.toml" || filename=="pyproject.toml" {
+        if let ok(manifest)=toml.parse(raw) {
+            if filename=="cargo.toml" {return mcp_cargo_names(manifest);}
+            if let some(project)=json.get(manifest,"project") {
+                if let ok(items)=mcp_strings(project,"dependencies") {for item in items {push(names,mcp_first_word(item,"<>=!~[;"));}}
+            }
+        }
+    } else if filename=="package.json" || filename=="composer.json" {
+        if let ok(manifest)=json.parse(raw) {
+            let sections=if filename=="composer.json" {["require","require-dev"]} else {["dependencies","devDependencies","peerDependencies","optionalDependencies"]};
+            for key in sections {
+                if let some(section)=json.get(manifest,key) {
+                    if let some(items)=json.keys(section) {for item in items {if filename!="composer.json" || item!="php" {push(names,item);}}}
+                }
+            }
+        }
+    } else if filename=="pom.xml" {
+        let parts=text_split(raw,"<artifactId>");
+        let mut i=1;let mut package=true;
+        while i<list_len(parts) {
+            if let ok(pair)=text.split_once(parts[i],"</artifactId>") {
+                let name=text.trim(pair[0]);
+                if name!="" && text.byte_len(name)<=256 {if package {package=false;} else {push(names,name);}}
+            }
+            i+=1;
+        }
+    }
+    return names;
+}
+
+fn mcp_index_dependencies(text path_name,text raw,list<text> lines) -> list<McpIndexDependency> {
+    let filename=text.ascii_lower(text.last_segment(path_name,"/"));
+    let ext=mcp_extension(path_name);
+    let mut found=map<text,McpIndexDependency>();
+    for name in mcp_manifest_names(filename,raw) {
+        if let some(dep)=mcp_graph_name(name) {put(found,text_join(["1",dep]," "),McpIndexDependency(dep,1,"manifest"));}
+    }
+    let mut occurrences=list_len(map_keys(found));
+    let mut line=0;
+    while line<list_len(lines) && line<100000 {
+        let s=text.trim(lines[line]);line+=1;
+        let mut declared=none();
+        let mut number=line;
+        if filename=="requirements.txt" && !text.starts_with(s,"#") && !text.starts_with(s,"-") {
+            declared=some(mcp_first_word(s,"<>=!~[;"));
+        } else if filename=="go.mod" {
+            if let some(value)=text.strip_prefix(s,"require ") {declared=some(mcp_first_word(value,""));}
+            else if !text.starts_with(s,"module ") && !text.starts_with(s,"/") && !text.starts_with(s,")") && text_contains(s," ") {
+                let candidate=mcp_first_word(s,"");if text_contains(candidate,".") || text_contains(candidate,"/") {declared=some(candidate);}
+            }
+        } else if text.ends_with(filename,".csproj") {
+            declared=mcp_quote_after(s,"PackageReference Include=\"","\"");number=1;
+        } else if filename=="gemfile" && text.starts_with(s,"gem ") {
+            for quote in ["'","\""] {if let some(name)=mcp_quote_after(s,quote,quote) {declared=some(name);break;}}
+        } else if filename=="build.gradle" || filename=="build.gradle.kts" {
+            for prefix in ["implementation","api","compileOnly","runtimeOnly","testImplementation"] {
+                if text.starts_with(s,prefix) {
+                    for quote in ["'","\""] {if let some(name)=mcp_quote_after(s,quote,quote) {
+                        let parts=text_split(name,":");declared=some(if list_len(parts)>1 {parts[1]} else {name});break;
+                    }}
+                    break;
+                }
+            }
+        }
+        if let some(value)=declared {if let some(dep)=mcp_graph_name(value) {put(found,text_join([int_text(number),dep]," "),McpIndexDependency(dep,number,"manifest"));occurrences+=1;}}
+        if occurrences<2000 {
+            for value in mcp_source_imports(ext,s) {
+                if let some(dep)=mcp_graph_name(value) {
+                    if !cli_one_of(dep,["crate","self","super"]) {put(found,text_join([int_text(line),dep]," "),McpIndexDependency(dep,line,"import"));occurrences+=1;}
+                }
+            }
+        }
+    }
+    let mut edges=list<McpIndexDependency>();
+    for key in map_keys(found) {if let some(value)=map_take(found,key) {push(edges,value);}}
+    return edges;
+}

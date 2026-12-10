@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Generated from pinned Gitbox ac2fcf9 src/app.rs by rustv-import.
+use std fs;
+fn export_manifest_path(path output_path) -> path {
+    let mut file_name = path(".");
+    file_name = fs.append_os(file_name, option_unwrap_or(fs.file_name(output_path), path("")));
+    file_name = fs.append_os(file_name, path(".manifest.json"));
+    return fs.with_file_name(output_path, file_name);
+}

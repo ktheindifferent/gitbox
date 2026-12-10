@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use sdk gitbox_storage;
+use std encoding;
+use std document;
+use std io;
+use std json;
+
+json struct LibraryArchive(text prefix,bool compress);
+json struct LibraryDataset(DatasetMetadata metadata,DatasetOptions options);
+json struct LibraryDatasetResult(ArchiveStats stats,ConversionStats conversions,option<json.Value> filter);
+json struct LibraryTraining(list<text> paths,list<text> contents);
+
+fn library_export(path repo,path output,DatasetMetadata metadata,DatasetOptions options) -> result<LibraryDatasetResult> {
+    let outcome=write_dataset_with_options(repo,output,metadata,options)?;
+    let mut filter:option<json.Value> = none();
+    if let some(receipt)=outcome.receipt {filter=some(gitbox_storage.filtered_value(receipt));}
+    return ok(LibraryDatasetResult(outcome.stats,outcome.conversions,filter));
+}
+fn public_api_command(list<path> args) -> result<int> {
+    if list_len(args)<2 {return err("missing library operation");}
+    let op=path_text(args[1])?;
+    let body=encoding.text(io.read_stdin(18446744073709551615)?)?;
+    let mut value=json.parse("null")?;
+    if op=="archive" && list_len(args)==4 {
+        let options:LibraryArchive=json.decode(body)?;
+        value=json.value(write_archive(args[2],args[3],options.prefix,options.compress)?)?;
+    } else if op=="parquet" && list_len(args)==4 {
+        let request:LibraryDataset=json.decode(body)?;
+        value=json.value(library_export(args[2],args[3],request.metadata,request.options)?)?;
+    } else if op=="identity" && list_len(args)==3 {
+        value=json.value(snapshot_identity(args[2])?)?;
+    } else if op=="document-capabilities" {
+        value=json.value(document.capabilities(sdk_path()))?;
+    } else if op=="profile" {
+        let options:DatasetOptions=json.decode(body)?;
+        let base=dataset_profile(options.compress,options.extract_documents,options.extract_binaries)?;
+        value=json.value(research_profile(options.research,base))?;
+    } else if op=="scan" {
+        let request:LibraryTraining=json.decode(body)?;
+        value=await_rust(gitbox_storage.scan_value(request.paths,request.contents))?;
+    } else {return err("unknown or incomplete library operation");}
+    print(json.encode(value));
+    return ok(0);
+}

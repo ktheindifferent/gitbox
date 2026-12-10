@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std json;
+use sdk gitbox_storage;
+
+json struct ResearchPolicy(int minimum, bool dangerous);
+json struct ConversionStats(int documents, int failures, map<text,int> reasons, int binaries);
+struct DatasetOutcome(ArchiveStats stats, option<gitbox_storage.Receipt> receipt, ConversionStats conversions);
+
+fn document_failed(ConversionStats prior, text reason) -> ConversionStats {
+    let mut stats=prior;
+    let mut reasons=stats.reasons;
+    let mut count=1;
+    match map_get(reasons,reason) {some(previous) {count+=previous;} none() {}}
+    put(reasons,reason,count);
+    stats.reasons=reasons;
+    stats.failures+=1;
+    return stats;
+}
+
+fn conversion_summary(ConversionStats stats) -> text {
+    let mut counts=list<text>();
+    for reason in map_keys(stats.reasons) {
+        match map_get(stats.reasons,reason) {
+            some(count) {push(counts,text_join([reason,int_text(count)],"="));}
+            none() {}
+        }
+    }
+    let detail=if list_len(counts)>0 {text_join([" (",text_join(counts,", "),")"],"")} else {""};
+    return text_join([int_text(stats.documents)," documents converted, ",int_text(stats.failures)," document failures",detail,", ",int_text(stats.binaries)," binaries summarized, "],"");
+}
+
+fn research_profile(ResearchPolicy policy, text base) -> text {
+    return gitbox_storage.profile(base,policy.minimum,policy.dangerous);
+}
+fn inspect_dataset(ResearchPolicy policy, DatasetRow row) -> result<option<gitbox_storage.Receipt>> {
+    if policy.minimum==0 && !policy.dangerous {return ok(none());}
+    let mut names=list<text>();
+    let mut texts=list<text>();
+    if policy.dangerous {
+        push(names,".gitbox/provider-api-metadata.json");push(texts,row.api_metadata_json);
+        push(names,".gitbox/repository-path.txt");push(texts,row.repo_path);
+        for file in row.files {
+            push(names,file.file_path);push(texts,file.file_path);
+            push(names,file.file_path);push(texts,file.content);
+        }
+    }
+    let id=gitbox_storage.identity(row.source,row.provider,row.source_name,row.repo_path,row.commit_id,row.filter_profile)?;
+    return await_rust(gitbox_storage.evaluate(id,row.total_size_bytes,policy.minimum,policy.dangerous,names,texts));
+}

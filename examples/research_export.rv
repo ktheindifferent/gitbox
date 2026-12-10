@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use sdk gitbox_storage;
+
+fn export_repository(list<path> args) -> result<int> {
+    if list_len(args)!=2 {return err("usage: research_export CHECKOUT OUTPUT.parquet");}
+    let metadata=DatasetMetadata("local","gitea","library-example","local/repository","{\"source\":\"local-example\"}");
+    let options=DatasetOptions(true,false,false,ResearchPolicy(4096,true));
+    let outcome=write_dataset_with_options(args[0],args[1],metadata,options)?;
+    match outcome.receipt {
+        some(receipt) {print(text_join(["filtered repository",gitbox_storage.filtered_description(receipt)],": "));}
+        none() {print(text_join(["wrote",int_text(outcome.stats.bytes),"retained UTF-8 bytes"]," "));}
+    }
+    return ok(0);
+}
+fn main() -> int {
+    match export_repository(args()) {
+        ok(code) {return code;}
+        err(reason) {stderr(reason);return 1;}
+    }
+}

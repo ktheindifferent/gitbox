@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std fs;
+use std json;
+use std math;
+use std time;
+use std task;
+use std text;
+
+json struct McpSearchHit(text repository,text path,int start_line,int end_line,f64 score,f64 lexical_score,f64 semantic_score,text chunk_kind,option<text> symbol,list<text> prompt_injection_rules,int redactions,text content);
+json struct McpRetrievalTrace(text query,text mode,option<text> explicit_repository,list<McpRoute> routes,list<text> loaded_shards,int cache_hits,int cache_misses,int candidate_results,int returned_results,int elapsed_ms);
+struct McpSearchBatch(list<McpSearchHit> hits,McpRetrievalTrace trace,list<json.Value> shards,list<McpExpansion> expansions,json.Value index);
+struct McpGlobalIndex(McpIndexStats stats,list<McpIndexedFile> files);
+json struct McpShardSummary(text repository,bool warm,json.Value index);
+json struct McpSearchShards(text strategy,list<json.Value> shards);
+json struct McpSearchSemantic(text engine,bool network_used,list<json.Value> learned_expansions);
+json struct McpSearchReport(text query,option<text> repository,list<text> tags,text routing,text mode,list<json.Value> results,McpSearchSemantic semantic,McpRetrievalTrace retrieval_trace,json.Value index);
+json struct McpReportedExpansion(text term,f64 confidence);
+json struct McpTraceResult(option<McpRetrievalTrace> trace);
+
+fn mcp_round_score(f64 score) -> f64 {return math.round64(score*1000.0f64)/1000.0f64;}
+fn mcp_tag_filters(json.Value args) -> result<list<text>> {
+    return mcp_optional_labels(args,"tags",20);
+}
+fn mcp_rank_excerpt(McpWorkspace ws,McpRankHit hit,f64 boost) -> result<McpSearchHit> {
+    return ok(McpSearchHit(hit.repository,hit.path,hit.start_line,hit.end_line,hit.score*boost,hit.lexical_score,hit.semantic_score,hit.chunk_kind,hit.symbol,hit.prompt_injection_rules,hit.redactions,hit.content));
+}
+fn mcp_show_ranks(McpWorkspace ws,list<McpRankHit> raw,f64 boost) -> list<McpSearchHit> {
+    let mut hits=list<McpSearchHit>();
+    for hit in raw {
+        match mcp_rank_excerpt(ws,hit,boost) {
+            ok(row) {push(hits,row);}
+            err(reason) {stderr(text_join(["[gitbox-mcp] stale index entry ",hit.repository,"/",hit.path,": ",reason],""));}
+        }
+    }
+    return hits;
+}
+fn mcp_expansion_sort(McpExpansion item) -> int {return 18446744073709551615-math.bits(item.confidence);}
+fn mcp_hit_sort(McpSearchHit hit) -> int {return 18446744073709551615-math.bits64(hit.score);}
+fn mcp_hit_repo(McpSearchHit hit) -> text {return hit.repository;}
+fn mcp_hit_file(McpSearchHit hit) -> text {return hit.path;}
+fn mcp_hit_line(McpSearchHit hit) -> int {return hit.start_line;}
+fn mcp_merge_hits(list<McpSearchHit> candidates,int limit) -> list<McpSearchHit> {
+    let ordered=sorted_by(sorted_by(sorted_by(sorted_by(candidates,mcp_hit_line),mcp_hit_file),mcp_hit_repo),mcp_hit_sort);
+    let mut seen=map<text,bool>();
+    let mut hits=list<McpSearchHit>();
+    for item in ordered {
+        let key=text_join([item.repository,item.path,int_text(item.start_line)],"\n");
+        if let some(found)=map_get(seen,key) {continue;}
+        put(seen,key,true);push(hits,item);
+        if list_len(hits)==limit {break;}
+    }
+    return hits;
+}
+fn mcp_global_index(McpWorkspace ws,McpRetrievalState state) -> result<McpGlobalIndex> {
+    if let some(current)=task.cache_get(state.global,"index") {return ok(current);}
+    return mcp_build_global(ws,state,false,state.control);
+}
+fn mcp_build_global(McpWorkspace ws,McpRetrievalState state,bool force,option<McpIndexControl> control) -> result<McpGlobalIndex> {
+    let stats=mcp_index_controlled_stats(ws,force,control)?;
+    let mut files=list<McpIndexedFile>();
+    for repo in ws.repositories {
+        let mut paths=list<text>();
+        for key in map_keys(stats.entries) {if let some(file)=map_get(stats.entries,key) {if file.repository==repo.name {push(paths,file.path);}}}
+        for relative in mcp_index_order(paths) {
+            if let some(file)=map_get(stats.entries,json.encode_record([repo.name,relative])?) {push(files,file);}
+        }
+    }
+    let index=McpGlobalIndex(stats,files);
+    task.cache_put(state.global,"index",index);
+    return ok(index);
+}
+fn mcp_adaptive_search(McpWorkspace ws,McpRetrievalState state,text query,option<text> repository,list<text> tags,text mode,int limit,int repository_limit) -> result<McpSearchBatch> {
+    let start=time.monotonic_ms();
+    let routes=mcp_route(ws,state,query,repository,tags,repository_limit)?;
+    let mut warm=0;let mut cold=0;
+    let mut all=list<McpSearchHit>();
+    let mut shards=list<json.Value>();
+    let mut expansions=map<text,f32>();
+    for route in routes {
+        let prior=cli_one_of(route.repository,mcp_loaded_names(state));
+        if prior {warm+=1;} else {cold+=1;}
+        match mcp_load_shard(ws,state,route.repository) {
+            ok(shard) {
+                let ranks=mcp_rank(ws,shard.files,query,some(route.repository),tags,mode,limit)?;
+                let boost=1.0f64+(if route.score>25.0f64 {0.25f64} else {route.score/100.0f64});
+                for hit in mcp_show_ranks(ws,ranks.hits,boost) {push(all,hit);}
+                push(shards,json.value(McpShardSummary(route.repository,prior,mcp_index_summary(shard.stats)?))?);
+                for item in ranks.expansions {if item.confidence>option_unwrap_or(map_get(expansions,item.term),0.0) {put(expansions,item.term,item.confidence);}}
+            }
+            err(reason) {if let some(name)=repository {return err(reason);} stderr(text_join(["[gitbox-mcp] skipping routed shard ",route.repository,": ",reason],""));}
+        }
+    }
+    let mut learned=list<McpExpansion>();
+    for key in map_keys(expansions) {if let some(weight)=map_get(expansions,key) {push(learned,McpExpansion(key,weight));}}
+    let hits=mcp_merge_hits(all,limit);
+    let trace=McpRetrievalTrace(query,mode,repository,routes,mcp_loaded_names(state),warm,cold,list_len(all),list_len(hits),time.monotonic_ms()-start);
+    task.cache_put(state.snapshots,"trace",json.value(trace)?);
+    if warm>0 {let metric=mcp_write_metric(ws,none(),"shard_hits",false,warm);}
+    if cold>0 {let metric=mcp_write_metric(ws,none(),"shard_misses",false,cold);}
+    return ok(McpSearchBatch(hits,trace,shards,sorted_by(learned,mcp_expansion_sort),json.value(McpSearchShards("repository_shards",shards))?));
+}
+fn mcp_global_search(McpWorkspace ws,McpRetrievalState state,text query,option<text> repo,list<text> tags,text mode,int limit) -> result<McpSearchBatch> {
+    let start=time.monotonic_ms();
+    let index=mcp_global_index(ws,state)?;
+    let ranked=mcp_rank(ws,index.files,query,repo,tags,mode,limit)?;
+    let hits=mcp_show_ranks(ws,ranked.hits,1.0f64);
+    let trace=McpRetrievalTrace(query,text_join(["global-",mode],""),repo,list<McpRoute>(),mcp_loaded_names(state),1,0,list_len(hits),list_len(hits),time.monotonic_ms()-start);
+    task.cache_put(state.snapshots,"trace",json.value(trace)?);
+    return ok(McpSearchBatch(hits,trace,list<json.Value>(),ranked.expansions,mcp_index_summary(index.stats)?));
+}
+fn mcp_search_result(McpSearchHit row) -> result<json.Value> {
+    let mut hit=row;
+    hit.score=mcp_round_score(row.score);
+    hit.lexical_score=mcp_round_score(row.lexical_score);
+    hit.semantic_score=mcp_round_score(row.semantic_score);
+    return json.with_field(json.value(hit)?,"resource_uri",json.value(mcp_file_uri(row.repository,row.path))?);
+}
+fn mcp_search_code(McpWorkspace ws,json.Value args,McpRetrievalState state) -> result<json.Value> {
+    mcp_argument_keys(args,["query","repository","tags","mode","limit","routing","repository_limit"])?;
+    let query=mcp_required_text(args,"query")?;
+    if text.byte_len(query)>1024 {return err("query is too long; maximum is 1024 bytes");}
+    let repo=mcp_optional_text(args,"repository")?;
+    let tags=mcp_tag_filters(args)?;
+    let mode=option_unwrap_or(mcp_optional_text(args,"mode")?,"hybrid");
+    if !cli_one_of(mode,["hybrid","lexical","semantic"]) {return err(text_join(["search mode must be hybrid, lexical, or semantic; got ",text.debug_literal(mode)],""));}
+    let limit=option_unwrap_or(mcp_optional_int(args,"limit")?,8);
+    if limit<1 || limit>20 {return err("limit must be between 1 and 20");}
+    let routing=option_unwrap_or(mcp_optional_text(args,"routing")?,"adaptive");
+    if !cli_one_of(routing,["adaptive","global"]) {return err("routing must be adaptive or global");}
+    let count=option_unwrap_or(mcp_optional_int(args,"repository_limit")?,mcp_index_limit(ws.config,"route_repositories",4));
+    if count<1 || count>50 {return err("repository_limit must be between 1 and 50");}
+    let batch=if routing=="global" {mcp_global_search(ws,state,query,repo,tags,mode,limit)?} else {mcp_adaptive_search(ws,state,query,repo,tags,mode,limit,count)?};
+    let mut lines=list<text>();let mut results=list<json.Value>();
+    for hit in batch.hits {
+        let score=json.fixed(json.value(hit.score)?,3)?;
+        push(lines,text_join([int_text(list_len(lines)+1),". ",hit.repository,"/",hit.path,":",int_text(hit.start_line),"-",int_text(hit.end_line)," (score ",score,")\n",hit.content],""));
+        push(results,mcp_search_result(hit)?);
+    }
+    if list_len(lines)==0 {push(lines,text_join(["No indexed code matched ",text.debug_literal(query),". Try concrete symbols, filenames, error text, or related implementation terms."],""));}
+    let mut expanded=list<json.Value>();
+    for item in batch.expansions {push(expanded,json.value(McpReportedExpansion(item.term,mcp_round_score(math.widen(item.confidence))))?);if list_len(expanded)==12 {break;}}
+    let info=McpSearchSemantic("local_distributional_v1",false,expanded);
+    stderr(text_join(["[gitbox-mcp] search terms=",int_text(list_len(mcp_terms(query,24)))," repository=",option_unwrap_or(repo,"all")," results=",int_text(list_len(results))],""));
+    return mcp_success(text_join(lines,"\n\n"),json.value(McpSearchReport(query,repo,tags,routing,mode,results,info,batch.trace,batch.index))?);
+}
+fn mcp_explain(McpRetrievalState state,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,list<text>())?;
+    if let some(raw)=task.cache_peek(state.snapshots,"trace") {
+        let trace: McpRetrievalTrace=json.decode(json.encode(raw))?;
+        let line=text_join(["Last retrieval routed to ",int_text(list_len(trace.routes))," repository shard(s), returned ",int_text(trace.returned_results)," of ",int_text(trace.candidate_results)," candidates in ",int_text(trace.elapsed_ms)," ms (",int_text(trace.cache_hits)," warm, ",int_text(trace.cache_misses)," cold)."],"");
+        return mcp_success(line,json.value(McpTraceResult(some(trace)))?);
+    }
+    return mcp_success("No retrieval has run in this shared daemon yet.",json.value(McpTraceResult(none()))?);
+}

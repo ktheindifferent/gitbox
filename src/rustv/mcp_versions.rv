@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std json;
+use std fs;
+use std text;
+use std git;
+use std toml;
+use std encoding;
+
+json struct McpManifestVersion(text path,option<text> name,option<text> version);
+json struct McpArtifactVersion(text repository,bool artifact,path root,list<text> versions);
+json struct McpVersionWorktree(bool linked,option<path> main,option<text> branch);
+json struct McpGitVersion(text repository,path root,option<text> head,text branch,bool clean,option<text> describe,list<text> tags_at_head,McpVersionWorktree worktree,list<McpManifestVersion> manifest_versions);
+json struct McpVersions(list<json.Value> repositories,bool include_linked_worktrees,bool network_used);
+
+fn mcp_manifest_version(McpWorkspace ws,McpRepository repo,text file) -> result<McpManifestVersion> {
+    if !mcp_path_allowed(ws,file) {return err("excluded manifest");}
+    let source=encoding.text(fs.read_scoped_regular(repo.root,file,2097152)?)?;
+    let mut name: option<text> = none();
+    let mut version: option<text> = none();
+    if file=="go.mod" {
+        for row in text_split(source,"\n") {
+            if let some(module)=text.strip_prefix(text.trim(row),"module ") {name=some(module);break;}
+        }
+    } else {
+        let mut object=json.parse("null")?;
+        if file=="Cargo.toml" || file=="pyproject.toml" {
+            let table=toml.parse(source)?;
+            let key=if file=="Cargo.toml" {"package"} else {"project"};
+            object=mcp_member(table,key,object);
+        } else {object=json.parse(source)?;}
+        if let some(field)=json.get(object,"name") {name=json.text(field);}
+        if let some(field)=json.get(object,"version") {version=json.text(field);}
+    }
+    if let none()=name {if let none()=version {return err("no version fields");}}
+    return ok(McpManifestVersion(file,name,version));
+}
+fn mcp_repository_versions(McpWorkspace ws,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,["repository","limit"])?;
+    let filter=mcp_optional_text(args,"repository")?;
+    let limit=option_unwrap_or(mcp_optional_int(args,"limit")?,200);
+    if limit<1 || limit>1000 {return err("limit must be between 1 and 1000");}
+    let mut selected=ws.repositories;
+    if let some(name)=filter {selected=[mcp_repo(ws,name)?];}
+    let mut rows=list<json.Value>();
+    for repo in selected {
+        if limit==list_len(rows) {break;}
+        if repo.artifact {
+            push(rows,json.value(McpArtifactVersion(repo.name,true,repo.root,list<text>()))?);
+            continue;
+        }
+        let snapshot=mcp_git_status_snapshot(ws,repo)?;
+        let refs=git.version_refs(sdk_path(),repo.root);
+        let mut describe: option<text> = none();
+        if let some(value)=refs.description {
+            let label=mcp_git_field(ws,value,4096);
+            describe=some(if snapshot.clean {label} else {text_join([label,"-dirty"],"")});
+        }
+        let mut branch: option<text> = none();
+        if let some(label)=repo.worktree_branch {branch=some(mcp_git_field(ws,label,1000));}
+        let mut tags=list<text>();
+        for tag in refs.tags {push(tags,mcp_git_field(ws,tag,1000));}
+        let mut manifests=list<McpManifestVersion>();
+        for file in ["Cargo.toml","package.json","pyproject.toml","composer.json","go.mod"] {
+            if let ok(record)=mcp_manifest_version(ws,repo,file) {push(manifests,record);}
+        }
+        let linked=if let some(main)=repo.worktree_main {true} else {false};
+        let worktree=McpVersionWorktree(linked,repo.worktree_main,branch);
+        push(rows,json.value(McpGitVersion(repo.name,repo.root,git.head_commit(repo.root),snapshot.branch,snapshot.clean,describe,tags,worktree,manifests))?);
+    }
+    let message=text_join(["Collected local version state for ",int_text(list_len(rows))," repositories/worktrees."],"");
+    return mcp_success(message,json.value(McpVersions(rows,mcp_flag(ws.config,"include_linked_worktrees",true)?,false))?);
+}

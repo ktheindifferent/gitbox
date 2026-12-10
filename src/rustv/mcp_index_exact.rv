@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std json;
+use std text;
+
+json struct McpExactFact(text source,text kind,text symbol,option<text> target,text repository,text path,int line,text detail);
+json struct McpEngineeringFact(text source,text category,option<text> severity,option<text> status,text name,text message,text repository,text path,int line,option<text> target_path,option<int> target_line);
+
+fn mcp_fact_citation(text repo,text path_name,int line) -> text {return text_join([repo,"/",path_name,":",int_text(line)],"");}
+fn mcp_exact_json(McpExactFact fact) -> result<json.Value> {
+    return json.with_field(json.value(fact)?,"citation",json.value(mcp_fact_citation(fact.repository,fact.path,fact.line))?);
+}
+fn mcp_engineering_json(McpEngineeringFact fact) -> result<json.Value> {
+    return json.with_field(json.value(fact)?,"citation",json.value(mcp_fact_citation(fact.repository,fact.path,fact.line))?);
+}
+fn mcp_source_line(list<text> lines,text needle) -> int {
+    let mut n=0;
+    for line in lines {n+=1;if text_contains(line,needle) {return n;}}
+    return 1;
+}
+fn mcp_at_text(json.Value value,text pointer) -> option<text> {return json.text(json.pointer(value,pointer)?);}
+fn mcp_at_int(json.Value value,text pointer) -> option<int> {return json.int(json.pointer(value,pointer)?);}
+fn mcp_json_items(json.Value value,text pointer) -> list<json.Value> {
+    if let some(items)=json.pointer(value,pointer) {if let ok(values)=json.array(items) {return values;}}
+    return list<json.Value>();
+}
+fn mcp_json_literal(json.Value value,text key) -> option<text> {
+    if let some(field)=json.get(value,key) {return some(json.encode(field));}
+    return none();
+}
+fn mcp_extract_exact(text repo,text file,text content,list<text> lines) -> list<McpExactFact> {
+    let name=text.ascii_lower(file);
+    let base=text.last_segment(name,"/");
+    let mut out=list<McpExactFact>();
+    if !text.ends_with(name,".json") && !text.ends_with(name,".lsif") {return out;}
+    let parsed=json.parse(content);
+    if base=="compile_commands.json" {
+        if let ok(value)=parsed {if let ok(items)=json.array(value) {
+            let mut n=0;
+            for row in items {
+                n+=1;if n>20000 {break;}
+                if let some(source)=mcp_field(row,"file") {
+                    let mut detail=option_unwrap_or(mcp_field(row,"command"),"");
+                    if let some(args)=json.get(row,"arguments") {if let ok(values)=json.array(args) {
+                        let mut parts=list<text>();
+                        for arg in values {if let some(s)=json.text(arg) {push(parts,s);if list_len(parts)==64 {break;}}}
+                        detail=text_join(parts," ");
+                    }}
+                    push(out,McpExactFact("compile_commands","compile_unit",text.truncate_utf8(source,512),mcp_field(row,"directory"),repo,file,mcp_source_line(lines,source),mcp_cache_safe(text.truncate_utf8(detail,2000))));
+                }
+            }
+        }}
+    }
+    if text.ends_with(name,".lsif") || text.ends_with(name,".lsif.json") {
+        let mut values=list<json.Value>();
+        if let ok(value)=parsed {if let ok(items)=json.array(value) {values=items;} else {push(values,value);}}
+        else {for line in lines {if let ok(value)=json.parse(line) {push(values,value);if list_len(values)==50000 {break;}}}}
+        for value in values {
+            let label=option_unwrap_or(mcp_field(value,"label"),"entry");
+            let id=option_unwrap_or(mcp_json_literal(value,"id"),"unknown");
+            let mut target=mcp_json_literal(value,"inV");
+            if let none()=target {target=mcp_json_literal(value,"inVs");}
+            let needle=text_join(["\"label\":\"",label,"\""],"");
+            push(out,McpExactFact("lsif",label,id,target,repo,file,mcp_source_line(lines,needle),mcp_cache_safe(text.truncate_utf8(json.encode(value),2000))));
+            if list_len(out)==50000 {break;}
+        }
+    }
+    if let ok(value)=parsed {
+        if text.ends_with(name,"scip.json") {
+            let mut docs=0;
+            for document in mcp_json_items(value,"/documents") {
+                docs+=1;if docs>10000 || list_len(out)>=50000 {break;}
+                let target=option_unwrap_or(mcp_field(document,"relative_path"),option_unwrap_or(mcp_field(document,"relativePath"),"unknown"));
+                let mut n=0;
+                for row in mcp_json_items(document,"/occurrences") {
+                    n+=1;if n>20000 || list_len(out)>=50000 {break;}
+                    if let some(symbol)=mcp_field(row,"symbol") {
+                        let mut range=list<text>();for item in mcp_json_items(row,"/range") {push(range,json.encode(item));}
+                        let roles=option_unwrap_or(mcp_at_int(row,"/symbol_roles"),option_unwrap_or(mcp_at_int(row,"/symbolRoles"),0));
+                        push(out,McpExactFact("scip",if roles%2==1 {"definition"} else {"occurrence"},text.truncate_utf8(symbol,1000),some(target),repo,file,mcp_source_line(lines,symbol),text_join([target,text_join(range,":")],":")));
+                    }
+                }
+            }
+        }
+        if let some(version)=json.get(value,"format_version") {if let some(index)=json.get(value,"index") {if let some(keys)=json.keys(index) {
+            let mut n=0;for key in keys {
+                n+=1;if n>20000 || list_len(out)>=50000 {break;}
+                if let some(item)=json.get(index,key) {if let some(symbol)=mcp_field(item,"name") {
+                    let mut kind="item";
+                    if let some(inner)=json.get(item,"inner") {if let some(names)=json.keys(inner) {if list_len(names)>0 {kind=names[0];}}}
+                    push(out,McpExactFact("rustdoc_json",kind,symbol,some(key),repo,file,mcp_source_line(lines,symbol),mcp_cache_safe(text.truncate_utf8(json.encode(item),2000))));
+                }}
+            }
+        }}}
+    }
+    return out;
+}

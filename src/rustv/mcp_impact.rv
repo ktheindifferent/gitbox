@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std fs;
+use std json;
+use std text;
+
+json struct McpLikelyTest(text repository,text path,int start_line,text reason);
+json struct McpImpact(text repository,text scope,option<text> base,option<text> head,list<text> changed_paths,list<McpChangedSymbol> changed_symbols,list<McpEdge> dependent_repository_edges,list<McpReference> cross_repository_references,list<McpLikelyTest> likely_tests,list<text> limitations);
+fn mcp_impact(McpWorkspace ws,json.Value args,McpRetrievalState state) -> result<json.Value> {
+    mcp_argument_keys(args,["repository","scope","base","head","limit"])?;
+    let name=mcp_required_text(args,"repository")?;let repo=mcp_repo(ws,name)?;
+    let scope=option_unwrap_or(mcp_optional_text(args,"scope")?,"working");
+    let base=mcp_optional_text(args,"base")?;let head=mcp_optional_text(args,"head")?;
+    mcp_change_spec(scope,base,head)?;
+    let limit=mcp_symbol_limit(args,100,500)?;
+    let changes=mcp_change_summary(ws,repo,scope,base,head)?;
+    let index=mcp_global_index(ws,state)?;let graph=mcp_dependency_graph(ws,index.files);
+    let mut dependents=list<McpEdge>();
+    for edge in graph.edges {if edge.to_repository==some(name) {push(dependents,edge);if list_len(dependents)==limit {break;}}}
+    let mut references=list<McpReference>();let mut seen=map<text,bool>();let mut symbols=0;
+    for symbol in changes.symbols {
+        if symbols==20 || list_len(references)==limit {break;}symbols+=1;
+        for item in mcp_index_references(ws,index.files,symbol.name,none(),true,20)? {
+            let key=mcp_reference_key(item);
+            if item.repository!=name && !option_unwrap_or(map_get(seen,key),false) {
+                put(seen,key,true);push(references,item);if list_len(references)==limit {break;}
+            }
+        }
+    }
+    let mut stems=map<text,bool>();
+    for relative in changes.paths {if let some(stem)=fs.file_stem(path(relative)) {put(stems,text.ascii_lower(fs.display(stem)),true);}}
+    let mut tests=list<McpLikelyTest>();
+    for file in index.files {
+        let lower=text.ascii_lower(file.path);
+        if text_contains(lower,"test") || text_contains(lower,"spec") {
+            let mut keep=false;for stem in map_keys(stems) {if text_contains(lower,stem) {keep=true;break;}}
+            if keep {for chunk in file.chunks {push(tests,McpLikelyTest(file.repository,file.path,chunk.start,"test path resembles a changed file"));if list_len(tests)==limit {break;}}}
+        }
+        if list_len(tests)==limit {break;}
+    }
+    let report=McpImpact(name,scope,base,head,changes.paths,changes.symbols,dependents,references,tests,["Impact is inferred from local manifests, imports, lexical references, and test naming.","Dynamic dispatch, generated code, runtime configuration, and unresolved external packages may be missed."]);
+    let message=text_join(["Impact analysis for ",name,": ",int_text(list_len(changes.paths))," paths, ",int_text(list_len(changes.symbols))," symbols, ",int_text(list_len(dependents))," dependent repository edges, ",int_text(list_len(references))," cross-repository references, ",int_text(list_len(tests))," likely tests."],"");
+    return mcp_success(message,json.value(report)?);
+}

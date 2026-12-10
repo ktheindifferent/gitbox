@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std fs;
+use std encoding;
+use std text;
+
+fn mcp_metadata_text(path file) -> result<text> {
+    if fs.link_kind(file)?!="file" {return err(text_join(["Git metadata ",fs.display(file)," is not a bounded regular file"],""));}
+    return encoding.text(fs.read_regular_bounded(file,16384)?);
+}
+fn mcp_resolve_pointer(path base,text value,text label) -> result<path> {
+    if text.has_control(value) {return err(text_join([label,"contains control characters"]," "));}
+    let unresolved=fs.join(base,value);
+    let kind=fs.link_kind(unresolved)?;
+    if kind=="link" {return err(text_join([label,fs.display(unresolved),"is a symbolic link"]," "));}
+    if label=="worktree backlink" && kind!="file" {return err(text_join([label,fs.display(unresolved),"is not a file"]," "));}
+    if label!="worktree backlink" && kind!="directory" {return err(text_join([label,fs.display(unresolved),"is not a directory"]," "));}
+    return fs.canonical(unresolved);
+}
+fn mcp_submodule(path tree,path metadata) -> result<unit> {
+    let mut cursor=fs.parent(tree);
+    let mut allowed=false;
+    while let some(ancestor)=cursor {
+        if let ok(modules)=fs.canonical(fs.join(ancestor,".git/modules")) {
+            if let some(relative)=fs.relative_to(metadata,modules) {allowed=true;break;}
+        }
+        cursor=fs.parent(ancestor);
+    }
+    if !allowed {return err(text_join(["refusing repository ",fs.display(tree)," whose gitdir points outside an ancestor .git/modules directory"],""));}
+    let config=mcp_metadata_text(fs.join(metadata,"config"))?;
+    let mut core=false;
+    for raw in text_split(config,"\n") {
+        let line=text.trim(raw);
+        if text.starts_with(line,"[") && text.ends_with(line,"]") {
+            core=text.ascii_lower(text.trim(text.strip_edges(line,"[","]")?))=="core";
+        } else if core {
+            if let ok(pair)=text.split_once(line,"=") {
+                if text.ascii_lower(text.trim(pair[0]))=="worktree" {
+                    let value=text.trim(pair[1]);
+                    let pointer=if let ok(unquoted)=text.strip_edges(value,"\"","\"") {unquoted} else {value};
+                    if pointer!="" && mcp_resolve_pointer(metadata,pointer,"submodule worktree")?==tree {return ok(());}
+                    return err(text_join(["submodule Git metadata ",fs.display(metadata)," does not point back to ",fs.display(tree)],""));
+                }
+            }
+        }
+    }
+    return err(text_join(["submodule Git metadata ",fs.display(metadata)," has no core.worktree backlink"],""));
+}
+fn mcp_git_metadata(path tree) -> result<option<path>> {
+    let marker=fs.join(tree,".git");
+    let kind=fs.link_kind(marker)?;
+    if kind=="missing" {return ok(none());}
+    let prefix=text_join(["refusing repository",fs.display(tree)]," ");
+    if kind=="link" {return err(text_join([prefix,"whose .git marker is a symbolic link"]," "));}
+    let mut metadata=marker;
+    if kind=="file" {
+        let raw=mcp_metadata_text(marker)?;
+        let lines=text_split(raw,"\n");
+        let mut pointer="";
+        if let some(rest)=text.strip_prefix(lines[0],"gitdir:") {pointer=text.trim(rest);}
+        if pointer=="" {return err(text_join([prefix,"with an invalid .git file"]," "));}
+        let mut n=1;
+        while n<list_len(lines) {if text.trim(lines[n])!="" {return err(text_join([prefix,"with an invalid multiline .git file"]," "));} n+=1;}
+        metadata=mcp_resolve_pointer(tree,pointer,"Git directory")?;
+    } else if kind!="directory" {return err(text_join([prefix,"with a non-file .git marker"]," "));}
+    if fs.link_kind(fs.join(metadata,"HEAD"))?!="file" {return err(text_join([prefix,"whose Git HEAD is not a regular file"]," "));}
+    if kind=="directory" {return ok(some(fs.canonical(marker)?));}
+    let link=fs.join(metadata,"gitdir");
+    if fs.link_kind(link)?=="missing" {mcp_submodule(tree,metadata)?;return ok(some(metadata));}
+    let backlink=text.trim(mcp_metadata_text(link)?);
+    if backlink=="" || text.has_control(backlink) {return err(text_join(["linked-worktree metadata",fs.display(metadata),"has an invalid gitdir backlink"]," "));}
+    if mcp_resolve_pointer(metadata,backlink,"worktree backlink")?!=fs.canonical(marker)? {return err(text_join(["linked-worktree metadata",fs.display(metadata),"does not point back to",fs.display(marker)]," "));}
+    let common=text.trim(mcp_metadata_text(fs.join(metadata,"commondir"))?);
+    if common=="" || text.has_control(common) {return err(text_join(["linked-worktree metadata",fs.display(metadata),"has an invalid commondir pointer"]," "));}
+    return ok(some(mcp_resolve_pointer(metadata,common,"common Git directory")?));
+}

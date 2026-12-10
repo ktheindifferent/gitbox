@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std git;
+use std json;
+use std text;
+
+json struct McpGrepMatch(text repository,text revision,text path,int line,text content,int redactions);
+json struct McpGrepReport(text repository,text revision,text query,option<text> path,bool truncated,int omitted_paths,list<McpGrepMatch> matches);
+
+fn mcp_search_at_ref(McpWorkspace ws,json.Value arguments) -> result<json.Value> {
+    mcp_argument_keys(arguments,["repository","revision","query","path","limit"])?;
+    let name=mcp_required_text(arguments,"repository")?;
+    let repo=mcp_repo(ws,name)?;
+    let revision=option_unwrap_or(mcp_optional_text(arguments,"revision")?,"HEAD");
+    mcp_validate_revision(revision,"revision")?;
+    let query=mcp_required_text(arguments,"query")?;
+    if text.byte_len(query)>1024 {return err("query is too long; maximum is 1024 bytes");}
+    if text.has_control(query) {return err("query cannot contain control characters");}
+    let file=mcp_optional_text(arguments,"path")?;
+    if let some(p)=file {mcp_file_scope(ws,p,"refusing historical search for a sensitive or excluded path")?;}
+    let limit=option_unwrap_or(mcp_optional_int(arguments,"limit")?,8);
+    if limit<1 || limit>100 {return err("limit must be between 1 and 100");}
+    mcp_check_git(repo)?;
+    let listed=git.tree_paths(sdk_path(),repo.root,revision,file);
+    if let err(reason)=listed {return err(mcp_git_failure(name,reason));}
+    let paths=mcp_filter_git_paths(ws,listed?);
+    let mut hits=list<McpGrepMatch>();
+    let mut lines=list<text>();
+    let mut truncated=paths.truncated;
+    if list_len(paths.paths)>0 {
+        let result_lines=git.grep_tree(sdk_path(),repo.root,revision,query,paths.paths);
+        if let err(reason)=result_lines {return err(mcp_git_failure(name,reason));}
+        let output=result_lines?;
+        truncated=truncated || output.truncated;
+        for row in output.entries {
+            if !mcp_path_allowed(ws,row.path) {continue;}
+            let sanitized=mcp_git_sanitize(ws,row.content)?;
+            let content=text.truncate_utf8(sanitized.content,2000);
+            let shown=mcp_git_field(ws,row.path,1000);
+            push(hits,McpGrepMatch(name,revision,shown,row.line,content,sanitized.count));
+            push(lines,text_join(["- ",name,"/",shown,":",int_text(row.line)," ",content],""));
+            if list_len(hits)==limit {truncated=true;break;}
+        }
+    }
+    if list_len(lines)==0 {push(lines,text_join(["No code at ",revision," matched ",text.debug_literal(query)," in ",name,"."],""));}
+    return mcp_success(text_join(lines,"\n"),json.value(McpGrepReport(name,revision,query,file,truncated,paths.omitted,hits))?);
+}
