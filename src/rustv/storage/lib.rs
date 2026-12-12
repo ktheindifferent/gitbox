@@ -135,8 +135,10 @@ pub fn raw_binary_summary(
     oid: String,
     data: std::sync::Arc<[u8]>,
     format_hint: String,
-) -> TaskFuture<String> {
-    Box::pin(worker(move || binary::binary_synopsis(&path, &oid, &data, &format_hint)))
+) -> TaskFuture<Result<String, String>> {
+    Box::pin(worker(move || {
+        rustv_std::block_on(binary::synopsis::rv_binary_synopsis(path, oid, data, format_hint))
+    }))
 }
 pub fn summarize(
     path: String,
@@ -159,7 +161,9 @@ pub fn summarize(
             ),
             None => {
                 let hint = rustv_std::block_on(binary::training_text::rv_binary_format_hint(path.clone(), data.clone()));
-                let content = binary::binary_synopsis(&path, &oid, &data, &hint);
+                let content = rustv_std::block_on(binary::synopsis::rv_binary_synopsis(
+                    path, oid, data, hint.clone(),
+                )).ok()?;
                 let language = rustv_std::block_on(binary::training_text::rv_binary_synopsis_language(hint));
                 (content, language)
             }

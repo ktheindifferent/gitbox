@@ -349,7 +349,7 @@ fn sync_source(Forge forge, SyncOptions options, SyncSummary previous) -> result
                                 message=result.message;
                                 if result.status=="written" {
                                     if kind=="archive" {summary.archives_written=summary.archives_written+1;} else {summary.parquet_written=summary.parquet_written+1;}
-                                } else if result.status=="filtered" {
+                                } else if result.status=="filtered" || result.status=="filtered_unchanged" {
                                     summary.parquet_filtered=summary.parquet_filtered+1;
                                     summary.parquet_shards_written=summary.parquet_shards_written+result.shards;
                                     summary.parquet_rows_superseded=summary.parquet_rows_superseded+result.superseded;
@@ -391,7 +391,7 @@ fn sync_source(Forge forge, SyncOptions options, SyncSummary previous) -> result
             }
         }
     }
-    if options.prune && list_len(map_keys(remote_names))>0 && previous.failed==summary.failed {
+    if options.prune && map_len(remote_names)>0 && previous.failed==summary.failed {
         let candidates=prune_local(forge,options,remote_names)?;
         summary.skipped=summary.skipped+candidates;
     }

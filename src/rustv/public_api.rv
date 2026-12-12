@@ -7,13 +7,13 @@ use std json;
 
 json struct LibraryArchive(text prefix,bool compress);
 json struct LibraryDataset(DatasetMetadata metadata,DatasetOptions options);
-json struct LibraryDatasetResult(ArchiveStats stats,ConversionStats conversions,option<json.Value> filter);
+json struct LibraryDatasetResult(ArchiveStats stats,ConversionStats conversions,option<ReceiptPublicReason> filter);
 json struct LibraryTraining(list<text> paths,list<text> contents);
 
 fn library_export(path repo,path output,DatasetMetadata metadata,DatasetOptions options) -> result<LibraryDatasetResult> {
     let outcome=write_dataset_with_options(repo,output,metadata,options)?;
-    let mut filter:option<json.Value> = none();
-    if let some(receipt)=outcome.receipt {filter=some(gitbox_storage.filtered_value(receipt));}
+    let mut filter:option<ReceiptPublicReason> = none();
+    if let some(receipt)=outcome.receipt {filter=some(receipt.filter);}
     return ok(LibraryDatasetResult(outcome.stats,outcome.conversions,filter));
 }
 fn public_api_command(list<path> args) -> result<int> {

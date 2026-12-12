@@ -63,6 +63,19 @@ with tempfile.TemporaryDirectory() as tmp:
         files={f["file_path"]:f for f in table["files"][0].as_py()}
         assert files["wide.txt"]["content"]==text
         assert "DOS/Windows executable" in files["sample.exe"]["content"]
+    # Compressed datasets have a broader document exclusion list than archives.
+    extensions = ["odt", "RTF", "epub", "mobi", "azw", "azw3", "fb2", "chm"]
+    for index, ext in enumerate(extensions):
+        (repo / ("book." + ext)).write_bytes(b"plain text" if index % 2 else b"\0binary material")
+    git("add", "--", "book.*")
+    git("-c", "user.email=gitbox@example.test", "-c", "user.name=Gitbox", "commit", "-qm", "documents")
+    for flags, included in [([], 1), (["--extract-binaries"], 4)]:
+        args = [*identity, metadata, "--compress", *flags]
+        result = run("dataset", repo, target, *args)
+        assert next(csv.reader([result.stdout]))[1:3] == [str(included), str(7 + len(extensions) - included)]
+        if oracle := os.environ.get("GITBOX_REFERENCE_DATASET"):
+            assert subprocess.check_output([oracle, repo, reference, *args], text=True) == result.stdout
+            assert target.read_bytes() == reference.read_bytes()
     saved = target.read_bytes()
     metadata.write_text("bad metadata")
     assert run("dataset", repo, target, *identity, metadata, check=False).returncode

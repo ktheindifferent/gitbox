@@ -47,6 +47,11 @@ fn publish_export(Forge forge, ListedRepo row, text raw, path checkout, SyncOpti
         if !archive {let retained=retain_dataset(forge,row,options.root)?;}
         return ok(Publication("unchanged","",output,0,0,0));
     }
+    if !archive {
+        if let some(reused)=reuse_filtered_dataset(forge,row,options,index,output,current)? {
+            return ok(reused);
+        }
+    }
     let started=report_export(forge,kind,row.full_name,"writing",fs.display(output),"")?;
     let mut details="";
     let mut stats=ArchiveStats("",0,0,0);

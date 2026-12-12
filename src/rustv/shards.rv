@@ -135,15 +135,44 @@ fn receipt_path(path root,text name) -> result<path> {
 }
 fn retain_dataset(Forge forge, ListedRepo row, path root) -> result<bool> {
     let file=receipt_path(root,row.full_name)?;
-    let cleared=await_rust(gitbox_storage.clear_receipt(file,forge.base,forge.provider,row.source,row.full_name))?;
+    let cleared=clear_filtered_snapshot(file,forge.base,forge.provider,row.source,row.full_name)?;
     return ok(true);
 }
-fn exclude_dataset(Forge forge, ListedRepo row, SyncOptions options, path output, gitbox_storage.Receipt receipt) -> result<Publication> {
+// Reuse a local exclusion only when it is still the sole record for the
+// requested snapshot. An interrupted retirement can leave an older shard row.
+fn reuse_filtered_dataset(Forge forge, ListedRepo row, SyncOptions options, ShardState state,
+    path output, text commit) -> result<option<Publication>> {
+    if options.research.minimum==0 && !options.research.dangerous {return ok(none());}
+    let file = receipt_path(options.root, row.full_name)?;
+    if !fs.entry_exists(file)? {return ok(none());}
+    let stamp = fs.file_stamp(file)?;
+    let stored = read_filtered_snapshot(file, stamp)?;
+    let owner = check_receipt_owner(stored, forge.base, forge.provider, row.source, row.full_name)?;
+    if stored.commit_id!=commit || fs.entry_exists(output)? || fs.entry_exists(export_manifest_path(output))? {
+        return ok(none());
+    }
+    let base = dataset_profile(options.compress, options.documents, options.binaries)?;
+    if stored.research_profile!=research_profile(options.research, base) {return ok(none());}
+    let mut publication = Publication("filtered_unchanged", filtered_message(stored)?, file, 0, 0, 0);
+    if let some(index) = state.index {
+        if gitbox_storage.logical(index, forge.base, forge.provider, row.source, row.full_name) {
+            let root = fs.checked_join(options.root, ".gitbox/parquet")?;
+            let stats = await_rust(gitbox_storage.exclude(root, output, forge.base, forge.provider,
+                row.source, row.full_name, true))?;
+            publication.shards = stats.shards;
+            publication.superseded = stats.superseded;
+            publication.rewritten = stats.rewritten;
+        }
+    }
+    if fs.file_stamp(file)?!=stamp {return err("filtered receipt changed during verification");}
+    return ok(some(publication));
+}
+fn exclude_dataset(Forge forge, ListedRepo row, SyncOptions options, path output, FilteredSnapshot receipt) -> result<Publication> {
     let root=fs.checked_join(options.root,".gitbox/parquet")?;
     let file=receipt_path(options.root,row.full_name)?;
     match fs.parent(file) {some(parent) {let made=fs.create_dirs(parent)?;} none() {return err("invalid receipt path");}}
     let stats=await_rust(gitbox_storage.exclude(root,output,forge.base,forge.provider,row.source,row.full_name,options.shard))?;
-    let written=await_rust(gitbox_storage.store_receipt(file,receipt))?;
-    let message=await_rust(gitbox_storage.filtered_message(receipt));
+    let written=store_filtered_snapshot(file,receipt)?;
+    let message=receipt.message;
     return ok(Publication("filtered",message,file,stats.shards,stats.superseded,stats.rewritten));
 }

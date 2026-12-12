@@ -146,7 +146,7 @@ fn mcp_search_code(McpWorkspace ws,json.Value args,McpRetrievalState state) -> r
 fn mcp_explain(McpRetrievalState state,json.Value args) -> result<json.Value> {
     mcp_argument_keys(args,list<text>())?;
     if let some(raw)=task.cache_peek(state.snapshots,"trace") {
-        let trace: McpRetrievalTrace=json.decode(json.encode(raw))?;
+        let trace: McpRetrievalTrace=json.from_value(raw)?;
         let line=text_join(["Last retrieval routed to ",int_text(list_len(trace.routes))," repository shard(s), returned ",int_text(trace.returned_results)," of ",int_text(trace.candidate_results)," candidates in ",int_text(trace.elapsed_ms)," ms (",int_text(trace.cache_hits)," warm, ",int_text(trace.cache_misses)," cold)."],"");
         return mcp_success(line,json.value(McpTraceResult(some(trace)))?);
     }

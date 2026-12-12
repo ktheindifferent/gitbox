@@ -29,13 +29,12 @@ fn matching_outputs(Forge forge, ListedRepo row, text raw, text commit, SyncOpti
             continue;
         }
         if options.research.minimum==0 && !options.research.dangerous {return ok(false);}
-        if fs.exists(file)? || fs.exists(manifest)? {return ok(false);}
+        if fs.entry_exists(file)? || fs.entry_exists(manifest)? {return ok(false);}
         match state.index {
             some(index) {if gitbox_storage.logical(index,forge.base,forge.provider,row.source,row.full_name) {return ok(false);}}
             none() {}
         }
-        let id=gitbox_storage.identity(forge.base,forge.provider,row.source,row.full_name,commit,profile)?;
-        if !await_rust(gitbox_storage.verified_receipt(receipt_path(options.root,row.full_name)?,id))? {return ok(false);}
+        if !verified_filtered_snapshot(receipt_path(options.root,row.full_name)?,forge.base,forge.provider,row.source,row.full_name,commit,profile)? {return ok(false);}
     }
     return ok(true);
 }
@@ -83,13 +82,13 @@ struct ResumeBatch(list<PendingRepo> normal,int skipped);
 
 // Historical manifests may omit counters. Resume uses their stored export identity.
 json struct ResumeManifest(text fingerprint,text commit_id,int output_size,text output_sha1);
-fn resume_manifest(path file) -> result<ResumeManifest> {
-    return json.decode(encoding.text(fs.read_regular_bounded(file,1048576)?)?);
+fn resume_manifest(path file,fs.FileStamp stamp) -> result<ResumeManifest> {
+    return json.decode(encoding.text(fs.read_stamped(file,stamp,1048576)?)?);
 }
 fn inspect_loose(Forge forge,ListedRepo row,text raw,SyncOptions options,text kind,text profile,path file,path sidecar) -> result<option<ResumeExport>> {
     let output_stamp=fs.file_stamp(file)?;
     let manifest_stamp=fs.file_stamp(sidecar)?;
-    let manifest=resume_manifest(sidecar)?;
+    let manifest=resume_manifest(sidecar,manifest_stamp)?;
     if manifest.output_size!=output_stamp.size || !is_hex(manifest.output_sha1,40) || !is_hex(manifest.commit_id,40) {return ok(none());}
     let expected=export_fingerprint(forge,row,raw,manifest.commit_id,options,kind)?;
     let mut note="";
@@ -113,7 +112,7 @@ fn stamps_match(list<ResumeFile> watched) -> bool {
     return true;
 }
 fn loose_identity_matches(ResumeExport output,bool verify_digest) -> bool {
-    if let ok(manifest)=resume_manifest(output.files[1].file) {
+    if let ok(manifest)=resume_manifest(output.files[1].file,output.files[1].stamp) {
         if manifest.fingerprint!=output.fingerprint || manifest.commit_id!=output.commit || manifest.output_size!=output.files[0].stamp.size {return false;}
         if !verify_digest {return true;}
         if let ok(digest)=fs.digest(output.file) {
@@ -158,13 +157,10 @@ fn inspect_resume_output(Forge forge,ListedRepo row,text raw,SyncOptions options
     let receipt=receipt_path(options.root,row.full_name)?;
     if !fs.entry_exists(receipt)? {return ok(none());}
     let stamp=fs.file_stamp(receipt)?;
-    let mut commit="";
-    match await_rust(gitbox_storage.receipt_commit_for_profile(receipt,profile))? {
-        some(value) {commit=value;}
-        none() {return ok(none());}
-    }
-    let id=gitbox_storage.identity(forge.base,forge.provider,row.source,row.full_name,commit,profile)?;
-    if !await_rust(gitbox_storage.verified_receipt(receipt,id))? {return ok(none());}
+    let stored=read_filtered_snapshot(receipt,stamp)?;
+    if stored.research_profile!=profile {return ok(none());}
+    let commit=stored.commit_id;
+    let verified=check_receipt_identity(stored,forge.base,forge.provider,row.source,row.full_name,commit,profile)?;
     let watched=[ResumeFile(receipt,stamp)];
     if !stamps_match(watched) {return err(text_join(["filtered Parquet receipt ",fs.display(receipt)," changed while it was verified"],""));}
     let note="filtered receipt and remote commit verified; repository remains absent from the active training dataset";
@@ -223,8 +219,7 @@ fn prepare_resume(Forge forge,ListedRepo row,text raw,SyncOptions options,ShardS
     return ok(some(ResumeCandidate(row,raw,profile,local,exports)));
 }
 fn receipt_still_verified(Forge forge,ListedRepo row,SyncOptions options,ResumeExport output,text head,text profile) -> result<bool> {
-    let id=gitbox_storage.identity(forge.base,forge.provider,row.source,row.full_name,head,profile)?;
-    if !await_rust(gitbox_storage.verified_receipt(output.file,id))? {return ok(false);}
+    if !verified_filtered_snapshot(output.file,forge.base,forge.provider,row.source,row.full_name,head,profile)? {return ok(false);}
     let file=export_file(options.root,row.full_name,"parquet")?;
     if fs.entry_exists(file)? || fs.entry_exists(export_manifest_path(file))? {
         return err(text_join(["filtered receipt ",fs.display(output.file)," conflicts with a loose Parquet output or manifest"],""));
@@ -354,7 +349,7 @@ fn resume_batch(Forge forge,SyncOptions options,ShardState state,Discovery disco
             }
         }
         if !forge.output_json {
-            let verified=list_len(map_keys(hits));
+            let verified=map_len(hits);
             print(text_join(["resume remote HEAD probes complete for ",range,": ",int_text(verified)," exact match(es), ",
                 int_text(count-verified)," candidate(s) will sync normally"],""));
         }
