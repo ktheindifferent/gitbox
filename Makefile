@@ -68,7 +68,8 @@ install: all
 .PHONY: check-sdk check-parity
 check-sdk: $(TOOLCHAIN)
 	@set -eu; sums=$$(realpath "$(RUSTV_SDK)/packages/gitbox_storage.sha256"); \
-	    cd "$(SRC)"; sha256sum --check --strict --quiet "$$sums" || { \
+	    cd "$(SRC)"; export LC_ALL=C; \
+	    sha256sum storage/*.r[sv] training_text.rv | diff -u "$$sums" - || { \
 	        echo "Gitbox storage sources differ from the compiled SDK. Rebuild the matching RustV SDK (see README.md)." >&2; exit 1; \
 	    }
 

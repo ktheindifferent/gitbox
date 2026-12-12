@@ -4,11 +4,11 @@ The `gitbox-gtk` executable runs the Gitbox CLI and displays its output. The Rus
 
 ## Build and launch
 
-From the repository root, run the following with an extracted x86-64 Linux RustV SDK.
+Use the [pinned RustV 0.0.2-dev full SDK](../../README.md#build-and-install) on x86-64 GNU/Linux. From the repository root, run
 
 ```sh
 export RUSTV_SDK=/absolute/path/to/RustV-SDK
-make RUSTV="$RUSTV_SDK/rustv1" build/gitbox build/gitbox-gtk
+make check-sdk gitbox gitbox-gtk
 ./build/gitbox-gtk --session "$PWD/gitbox-display"
 ```
 

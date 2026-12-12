@@ -27,21 +27,36 @@ different owners do not collide.
 
 ## Build and install
 
-This branch builds against the unreleased RustV 0.0.2 development SDK on x86-64 GNU/Linux. Build the pinned toolchain once, then use its full SDK for the CLI, desktop and Cargo bindings. The SDK includes Git, Git LFS and the document and desktop engines. The SDK build requires Docker Buildx. [Compiler and SDK source](https://github.com/ktheindifferent/RustV/commit/692a89480889d59998dc36f71e77ec3fc7b01590)
+This branch targets the unreleased **RustV 0.0.2-dev** SDK on x86-64 GNU/Linux. Build [the pinned compiler and SDK](https://github.com/ktheindifferent/RustV/commit/66152df8d84d89b814f5f09a2a09ada833596783) once. The full SDK includes Git, Git LFS, the document converters and the desktop runtime. The published 0.0.1 SDK lacks the required language and storage APIs.
+
+The SDK build uses Rust, Cargo, GNU Make, Python 3 and Docker Buildx. See the [Linux toolchain guide](https://github.com/ktheindifferent/RustV/blob/66152df8d84d89b814f5f09a2a09ada833596783/docs/toolchain.md#multi-file-applications-and-the-linux-sdk) for host prerequisites. From the Gitbox checkout, run
 
 ```sh
 git clone https://github.com/ktheindifferent/RustV.git ../RustV-gitbox-sdk
-git -C ../RustV-gitbox-sdk checkout --detach 692a89480889d59998dc36f71e77ec3fc7b01590
+git -C ../RustV-gitbox-sdk checkout --detach 66152df8d84d89b814f5f09a2a09ada833596783
 make -C ../RustV-gitbox-sdk sdk-linux-full
-export RUSTV_SDK="$HOME/.local/share/rustv/gitbox-0.0.2-dev"
+export RUSTV_SDK="$HOME/.local/share/rustv/gitbox-002-66152df"
 mkdir -p "$RUSTV_SDK"
 tar -xzf ../RustV-gitbox-sdk/build/rustv-linux-full-sdk.tar.gz -C "$RUSTV_SDK"
-make gitbox gitbox-gtk research-export
+make check-sdk gitbox gitbox-gtk research-export
 ./build/gitbox --help
 make install PREFIX="$HOME/.local"
 ```
 
-The binaries use the SDK installation they were built against. Use `make check` for application and protocol tests, and `make check-compat` to exercise the optional Rust consumer package with Cargo. Set `GITBOX_REFERENCE_CLI` to the absolute path of a Rust Gitbox build at `ff387de951073b07bfa2bad1928157477d58687b` for differential tests. The test harness uses Python 3 and local fixture tools.
+Keep the SDK at its build-time location. The Linux executables embed its loader and library paths. Set `RUSTV_SDK` to that directory when building and testing. To try the standalone [RustV export example](examples/research_export.rv), run `./build/research-export /path/to/checkout /tmp/repository.parquet`.
+
+### Verify the port
+
+The test fixtures use Python 3.11 or later with PyArrow and Paramiko, Git, Git LFS, OpenSSH client tools, OpenSSL and Zstandard. They create temporary repositories and local servers.
+
+| Command | What it checks |
+| --- | --- |
+| `make check-sdk` | Compares the sources used by the precompiled Gitbox storage package with the SDK’s SHA-256 manifest. Rebuild the SDK after changing those sources. |
+| `make check` | Exercises the CLI, desktop, export and recovery workflows, MCP tools, document engines and local Git transports. |
+| `make check-parity` | Builds the pinned Rust CLI and three reference exporters with Cargo, runs the application tests against them, then checks eight end-to-end sync scenarios. |
+| `make check-compat` | Runs the Rust consumer and command adapter tests with Cargo. |
+
+`make check-parity` reads [the Rust baseline at `ff387de`](https://github.com/ktheindifferent/gitbox/tree/ff387de951073b07bfa2bad1928157477d58687b) from Git history in a temporary directory. Your current branch and working files stay in place. For a shallow clone, pass `GITBOX_REFERENCE_CHECKOUT=/path/to/full/gitbox`. Reports in `build/gitbox-validation/` include the shared CLI comparisons and checks of checkout contents, file modes, export bytes, exit codes and output streams. Only clock-dependent index progress and elapsed time may vary. To use an existing Rust CLI for individual tests, set `GITBOX_REFERENCE_CLI` to its absolute path.
 
 ## Current scope
 
@@ -826,6 +841,12 @@ deletion or resume. An interrupted rerun can verify the receipt and remote HEAD
 without recloning the filtered snapshot. A later commit or policy change is
 evaluated again.
 
+When several repositories share a part, Gitbox batches their exclusions into a
+single rewrite. For filtered snapshots the CLI stages private receipts, checks
+the replacement index and emits `filtered_finalized` after retirement succeeds.
+Requested checkout cleanup waits for this verification. `--dry-run` reports
+selection exclusions without rewriting the shard.
+
 `--extract-documents` is an explicit, Parquet-only opt-in for repositories that
 contain books, manuals, and other document-heavy material. It converts text
 from PDF; DOC/DOCX; ODT; RTF; and EPUB/MOBI/AZW/AZW3/FB2/CHM files and stores
@@ -1054,7 +1075,9 @@ between hosts that have the same `owner/repo` path.
 
 ## Rust crate integration
 
-Rust applications can continue to depend on this repository's `gitbox` crate. It exposes `archive`, `parquet_export`, `research`, `filter_receipt` and `parquet_shard`. The adapter embeds a matching RustV worker for application operations and shares the SDK's receipt and shard implementations. Building the adapter requires Cargo and the SDK. The CLI builds from RustV source and still links the SDK’s Gitbox-specific package for shard transactions, receipt persistence, guarded checkout removal and binary synopsis generation. Git advertisement parsing, research profile hashing, binary-format selection and UTF-16 training-text policy run in RustV.
+Rust applications can continue to depend on this repository’s `gitbox` crate. It exposes `archive`, `parquet_export`, `research`, `filter_receipt` and `parquet_shard`. The adapter embeds a RustV worker for application operations. The Rust API keeps its receipt implementation and shares the SDK’s shard transaction code. Building the adapter requires Cargo and the full SDK. [Consumer build options](src/rustv/compat/README.md)
+
+The RustV CLI parses Git advertisements, decodes training text and writes and verifies canonical v1 receipts. The SDK precompiles RustV code for research classification, binary summaries and checkout discovery. Rust provides the shard transactions, guarded checkout quarantine and Arrow/Parquet encoding.
 
 ```rust
 use gitbox::parquet_export::{
@@ -1113,7 +1136,8 @@ distributing a combined work must satisfy the license's requirements.
 
 - `src/rustv/main.rv`, `cli.rv`, `discovery.rv` and `sync.rv` implement the CLI, forge discovery and synchronization.
 - `src/rustv/mcp_index*.rv` build the persistent index. The other `mcp_*.rv` modules implement ranking, context, history, project memory, transport and the MCP tools.
-- `src/rustv/archive.rv`, `dataset.rv`, `research.rv` and `shards.rv` implement the export and research APIs. `src/rustv/storage` holds the shared SDK storage package.
+- `src/rustv/archive.rv`, `dataset.rv`, `research.rv` and `shards.rv` implement the export and research APIs. `filtered_receipt.rv` and `retirement.rv` coordinate receipt verification and removal of superseded rows.
+- `src/rustv/storage` mirrors the Gitbox package compiled into the RustV SDK. Its RustV modules and `src/rustv/training_text.rv` are included in `make check-sdk`.
 - `src/rustv/compat` provides the Rust library bindings. The native research exporter is in `examples/research_export.rv`.
 
 ## Native GUI
