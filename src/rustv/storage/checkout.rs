@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Discover local checkouts without descending through repositories or links.
+//! Capture checkout identities and revalidate them around quarantine.
 use rustv_std::{RvList, prelude::TaskFuture, worker};
 use std::{
     fs,
@@ -26,64 +26,39 @@ fn id(meta: &fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (meta.dev(), meta.ino())
 }
-fn scan(root: PathBuf) -> Result<RvList<Checkout>, String> {
-    let mut repos = Vec::new();
-    match fs::symlink_metadata(&root) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(RvList::new(repos)),
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Err("checkout root must be a directory".into()),
-        Err(e) => return Err(e.to_string()),
+#[allow(unused, nonstandard_style, unused_parens)]
+mod discovery {
+    use super::{marker, Checkout as rv_Checkout};
+    use rustv_std::prelude::*;
+    include!(env!("RUSTV_GITBOX_CHECKOUTS_RS"));
+
+    // Keep inode identities private to the SDK. Recheck the directory type
+    // after enumeration so a replacement link cannot become a candidate.
+    async fn rv_probe_checkout(
+        root: std::path::PathBuf,
+        child: std::path::PathBuf,
+        name: String,
+    ) -> Result<Option<rv_Checkout>, String> {
+        rustv_std::worker(move || {
+            let dir = std::fs::symlink_metadata(&child).map_err(|e| e.to_string())?;
+            if !dir.is_dir() {
+                return Err("checkout directory changed during discovery".into());
+            }
+            let Some(_git) = marker(&child)? else { return Ok(None) };
+            Ok(Some(rv_Checkout {
+                p_name: name,
+                root,
+                #[cfg(target_os = "linux")]
+                identity: [super::id(&dir), super::id(&_git)],
+            }))
+        }).await
     }
-    let mut stack = vec![(PathBuf::new(), 0usize)];
-    let mut count = 0usize;
-    while let Some((relative, depth)) = stack.pop() {
-        for entry in fs::read_dir(root.join(&relative)).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-                continue;
-            }
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| "non-UTF-8 directory name")?;
-            if name.eq_ignore_ascii_case(".git")
-                || (depth == 0 && name.eq_ignore_ascii_case(".gitbox"))
-                || (name.starts_with(".gitbox-clone-") && name.ends_with(".partial"))
-                || name.starts_with(".gitbox-prune-")
-            {
-                continue;
-            }
-            count += 1;
-            if count > 1_000_000 {
-                return Err("local checkout directory limit exceeded".into());
-            }
-            let child = relative.join(&name);
-            if let Some(_marker) = marker(&entry.path())? {
-                repos.push(Checkout {
-                    p_name: child
-                        .to_str()
-                        .ok_or("invalid repository name")?
-                        .replace(std::path::MAIN_SEPARATOR, "/"),
-                    root: root.clone(),
-                    #[cfg(target_os = "linux")]
-                    identity: [
-                        id(&entry.metadata().map_err(|e| e.to_string())?),
-                        id(&_marker),
-                    ],
-                });
-            } else if depth + 1 >= 128 {
-                return Err("local checkout depth limit exceeded".into());
-            } else {
-                stack.push((child, depth + 1));
-            }
-        }
-    }
-    repos.sort_by(|a, b| a.p_name.cmp(&b.p_name));
-    Ok(RvList::new(repos))
 }
+
 pub fn checkouts(root: PathBuf) -> TaskFuture<Result<RvList<Checkout>, String>> {
-    Box::pin(worker(move || scan(root)))
+    Box::pin(discovery::rv_discover_checkouts(root))
 }
+
 pub fn remove_checkout(checkout: Checkout) -> TaskFuture<Result<(), String>> {
     Box::pin(worker(move || remove(&checkout, None)))
 }

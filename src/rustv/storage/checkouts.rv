@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std fs;
+use std text;
+
+// Capture every checkout before pruning any of them. A failed traversal
+// cannot turn an incomplete inventory into a partial prune.
+struct CheckoutDirectory(path directory, text relative, int depth);
+
+fn skip_checkout_directory(text name, int depth) -> bool {
+    let lower = text.ascii_lower(name);
+    return lower==".git" || (depth==0 && lower==".gitbox")
+        || (text.starts_with(name, ".gitbox-clone-") && text.ends_with(name, ".partial"))
+        || text.starts_with(name, ".gitbox-prune-");
+}
+
+fn checkout_name(Checkout item) -> text {return item.name;}
+
+fn discover_checkouts(path root) -> result<list<Checkout>> {
+    let kind = fs.link_kind(root)?;
+    let mut repos = list<Checkout>();
+    if kind=="missing" {return ok(repos);}
+    if kind!="directory" {return err("checkout root must be a directory");}
+    let mut stack = [CheckoutDirectory(root, "", 0)];
+    let mut count = 0;
+    while let some(parent) = list_pop(stack) {
+        // child_directories ignores symlinks, even when they point at a repo.
+        for child in fs.child_directories(parent.directory)? {
+            let component = option_ok_or(fs.file_name(child), "invalid repository name")?;
+            let name = path_text(component)?;
+            if skip_checkout_directory(name, parent.depth) {continue;}
+            count += 1;
+            if count>1000000 {return err("local checkout directory limit exceeded");}
+            let relative = if parent.depth==0 {name} else {text_join([parent.relative, name], "/")};
+            if let some(repo) = probe_checkout(root, child, relative)? {
+                push(repos, repo);
+            } else {
+                if parent.depth+1>=128 {return err("local checkout depth limit exceeded");}
+                push(stack, CheckoutDirectory(child, relative, parent.depth+1));
+            }
+        }
+    }
+    return ok(sorted_by(repos, checkout_name));
+}

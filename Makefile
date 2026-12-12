@@ -15,7 +15,7 @@ EXPORT_SOURCES := $(addprefix $(SRC)/,$(addsuffix .rv,$(EXPORT_MODULES)))
 SDK_VERSION := $(wildcard $(RUSTV_SDK)/sdk.version)
 TOOLCHAIN := build/rustv-toolchain
 MCP_TESTS := $(sort $(wildcard tests/gitbox_mcp_*.py))
-APP_SUITES := gitbox gitbox_cli gitbox_pagination gitbox_admin gitbox_discovery gitbox_metadata gitbox_dataset gitbox_binary gitbox_receipts gitbox_shard_recovery gitbox_head_probe gitbox_resume
+APP_SUITES := gitbox gitbox_cli gitbox_pagination gitbox_admin gitbox_discovery gitbox_metadata gitbox_dataset gitbox_binary gitbox_receipts gitbox_prune gitbox_shard_recovery gitbox_head_probe gitbox_resume
 
 .PHONY: all gitbox gitbox-gtk research-export install check check-rustv check-compat
 all: gitbox gitbox-gtk

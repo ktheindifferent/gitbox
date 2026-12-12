@@ -3,29 +3,48 @@ use sdk gitbox_storage;
 use std fs;
 use std text;
 
+struct PruneCandidate(gitbox_storage.Checkout checkout, path output);
+
 fn prune_local(Forge forge, SyncOptions options, map<text,bool> remote_names) -> result<int> {
-    let local=await_rust(gitbox_storage.checkouts(options.root))?;
-    let mut count=0;
+    let local = await_rust(gitbox_storage.checkouts(options.root))?;
+    let owner = text_join([text.ascii_lower(forge.owner), "/"], "");
+    let mut candidates = list<PruneCandidate>();
+    // Verify all candidate paths before the first removal. The SDK checks
+    // checkout and marker identities again when each directory is quarantined.
     for checkout in local {
-        let name=checkout.name;
-        if forge.owner!="" && !text.starts_with(text.ascii_lower(name),text_join([text.ascii_lower(forge.owner),"/"],"")) {continue;}
-        match map_get(remote_names,name) {some(exists) {continue;} none() {}}
-        let output=fs.checked_join(options.root,name)?;
-        let mut status="candidate";
-        if options.confirm {
-            if options.dry_run {status="would_prune";}
-            else {let removed=await_rust(gitbox_storage.remove_checkout(checkout))?;status="pruned";}
-        }
-        if forge.output_json {let event=sync_event(forge,"prune",name,status,fs.display(output),"")?;}
-        else {print(text_join([if options.confirm {"prune"} else {"prune-candidate"},fs.display(output)]," "));}
-        count=count+1;
+        let name = checkout.name;
+        if forge.owner!="" && !text.starts_with(text.ascii_lower(name), owner) {continue;}
+        if map_contains(remote_names, name) {continue;}
+        let output = fs.checked_join(options.root, name)?;
+        push(candidates, PruneCandidate(checkout, output));
     }
+
+    for candidate in candidates {
+        let name = candidate.checkout.name;
+        let output = fs.display(candidate.output);
+        let mut status = "candidate";
+        if options.confirm {
+            if options.dry_run {status = "would_prune";}
+            else {
+                let removed = await_rust(gitbox_storage.remove_checkout(candidate.checkout))?;
+                status = "pruned";
+            }
+        }
+        if forge.output_json {
+            let event = sync_event(forge, "prune", name, status, output, "")?;
+        } else {
+            print(text_join([if options.confirm {"prune"} else {"prune-candidate"}, output], " "));
+        }
+    }
+    let count = list_len(candidates);
     if count==0 {
-        if forge.output_json {let event=sync_event(forge,"prune","","ok","","no local-only repositories")?;}
-        else {print("prune ok no local-only repositories");}
+        if forge.output_json {
+            let event = sync_event(forge, "prune", "", "ok", "", "no local-only repositories")?;
+        } else {print("prune ok no local-only repositories");}
     } else if !options.confirm {
-        let message=text_join(["found",int_text(count),"local-only repository path(s); add --confirm-prune to remove them"]," ");
-        if forge.output_json {let event=sync_event(forge,"prune","","found","",message)?;} else {print(text_join(["prune",message]," "));}
+        let message = text_join(["found", int_text(count), "local-only repository path(s); add --confirm-prune to remove them"], " ");
+        if forge.output_json {let event = sync_event(forge, "prune", "", "found", "", message)?;}
+        else {print(text_join(["prune", message], " "));}
     }
     return ok(count);
 }
