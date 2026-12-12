@@ -81,12 +81,10 @@ fn mcp_top_snapshot(McpWorkspace ws) -> result<McpTop> {
     let mut tools=list<McpTopTool>();
     let mut calls=0;
     let mut errors=0;
-    for key in map_keys(store.tool_calls) {
-        if let some(metric)=map_get(store.tool_calls,key) {
-            let average=if metric.calls>0 {metric.total_latency_ms/metric.calls} else {0};
-            push(tools,McpTopTool(key,metric.calls,metric.errors,average,metric.max_latency_ms));
-            calls+=metric.calls;errors+=metric.errors;
-        }
+    for key, metric in store.tool_calls {
+        let average=if metric.calls>0 {metric.total_latency_ms/metric.calls} else {0};
+        push(tools,McpTopTool(key,metric.calls,metric.errors,average,metric.max_latency_ms));
+        calls+=metric.calls;errors+=metric.errors;
     }
     return ok(McpTop(running,calls,errors,store.shard_cache_hits,store.shard_cache_misses,store.index_invalidations,store.watcher_events,store.daemon_clients,store.started_unix_seconds,store.updated_unix_seconds,mcp_file_size(cache),mcp_file_size(hot),mcp_context_count(paths.contexts),mcp_file_size(runtime.log),tools,paths));
 }
@@ -110,8 +108,9 @@ fn mcp_observability(McpWorkspace ws,json.Value args,McpRetrievalState state) ->
     raw=json.with_field(raw,"memory_path",json.value(fs.join(data,"memory.json"))?)?;
     raw=json.with_field(raw,"daemon",json.value(McpDaemonFiles(files.socket,files.log,files.pid))?)?;
     let mut count=0;let mut errors=0;
-    for key in map_keys(observed.metrics.tool_calls) {
-        if let some(metric)=map_get(observed.metrics.tool_calls,key) {count+=metric.calls;errors+=metric.errors;}
+    for metric in map_iter_values(observed.metrics.tool_calls) {
+        count += metric.calls;
+        errors += metric.errors;
     }
     return mcp_success(text_join(["Gitbox MCP metrics: ",int_text(count)," tool calls, ",int_text(errors)," errors, ",int_text(observed.metrics.shard_cache_hits)," warm shard hits, ",int_text(observed.metrics.shard_cache_misses)," cold shard loads, ",int_text(list_len(observed.loaded_shards))," loaded shards."],""),raw);
 }

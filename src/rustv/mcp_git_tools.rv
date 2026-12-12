@@ -108,7 +108,7 @@ fn mcp_file_group(text relative) -> text {
 fn mcp_area_order(McpArea entry) -> int {return 18446744073709551615-entry.files;}
 fn mcp_area_list(map<text,int> counts,int limit) -> list<McpArea> {
     let mut items=list<McpArea>();
-    for key in map_keys(counts) {push(items,McpArea(key,option_unwrap_or(map_get(counts,key),0)));}
+    for key, count in counts {push(items,McpArea(key,count));}
     let ordered=sorted_by(items,mcp_area_order);
     let mut limited=list<McpArea>();
     for item in ordered {if list_len(limited)==limit {break;} push(limited,item);}

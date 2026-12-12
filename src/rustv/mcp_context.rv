@@ -165,11 +165,10 @@ fn mcp_record_context(McpWorkspace ws,text id,option<text> session,text identity
             if existing.workspace_identity==identity {next.queries=existing.queries;next.citations=existing.citations;next.created_unix_seconds=existing.created_unix_seconds;}
         } else {push(entries,existing);}
     }
-    let mut queries=next.queries;
-    if list_len(queries)==0 || queries[list_len(queries)-1]!=query {push(queries,query);}
-    let mut kept=list<text>();let mut i=0;
-    for q in queries {if i+20>=list_len(queries) {push(kept,q);} i+=1;}
-    next.queries=kept;
+    let count=list_len(next.queries);
+    if count==0 || next.queries[count-1]!=query {push(next.queries,query);}
+    let length=list_len(next.queries);
+    if length>20 {next.queries=next.queries[length-20..];}
     let mut citations=next.citations;
     for hit in evidence {
         let repo=mcp_context_word(hit,"repository");let path_name=mcp_context_word(hit,"path");
@@ -202,8 +201,11 @@ fn mcp_unseen_hit(McpSearchHit original,list<McpCitation> previous) -> option<Mc
             if encoding.sha1(encoding.bytes(text.trim_end(text_join(prefix,"\n"))))==citation.content_sha1 && citation.end_line>delivered {delivered=citation.end_line;}
         }
         if delivered==0 {return some(hit);}
-        let mut rest=list<text>();let mut pos=hit.start_line;
-        for line in lines {if pos>delivered {push(rest,line);} pos+=1;}
+        if delivered==hit.end_line {return none();}
+        let skip=delivered-hit.start_line+1;
+        let length=list_len(lines);
+        let first=if skip<length {skip} else {length};
+        let rest=lines[first..];
         hit.start_line=delivered+1;hit.content=text_join(rest,"\n");
     }
     return none();

@@ -87,10 +87,29 @@ fn mcp_index_order(list<text> paths) -> list<text> {
         push(group,name);put(buckets,priority,group);
     }
     let mut out=list<text>();
-    for rank in map_keys(buckets) {
-        if let some(group)=map_take(buckets,rank) {for name in group {push(out,name);}}
-    }
+    for group in map_iter_values(buckets) {list_extend(out, group);}
     return out;
+}
+
+// Walk the file table once for the whole workspace. Within a repository,
+// keep the index priority order and ordered-map tie breaks used by search.
+fn mcp_ordered_files(map<text,McpIndexedFile> entries, list<McpRepository> repos) -> result<list<McpIndexedFile>> {
+    let mut groups = map<text,list<text>>();
+    for file in map_iter_values(entries) {
+        let mut paths = option_unwrap_or(map_take(groups, file.repository), list<text>());
+        push(paths, file.path);
+        put(groups, file.repository, paths);
+    }
+    let mut ordered = list<McpIndexedFile>();
+    for repo in repos {
+        if let some(paths) = map_take(groups, repo.name) {
+            for relative in mcp_index_order(paths) {
+                let key = json.encode_record([repo.name, relative])?;
+                if let some(file) = map_get(entries, key) {push(ordered, file);}
+            }
+        }
+    }
+    return ok(ordered);
 }
 fn mcp_index_rules() -> result<McpIndexRules> {
     let definition=regex.compile("^(?:(?:pub(?:\\([^)]*\\))?|public|private|protected|internal|export|default|async|unsafe|extern|final|abstract|sealed|open|override|partial|data)\\s+)*(fn|def|function|func|fun|class|struct|enum|trait|interface|protocol|record|union|type|const|static|mod|module|impl|macro_rules!)\\s+[&*]*\\s*([_$\\p{Alphabetic}][_$\\p{Alphabetic}\\p{Number}]*)")?;
@@ -312,11 +331,9 @@ fn mcp_build_controlled_index(McpWorkspace ws,path cache_file,bool write,bool fo
     let old_count=map_len(old_files);
     let mut old_limited=0;
     let mut old_risk=0;
-    for key in map_keys(old_files) {
-        if let some(file)=map_get(old_files,key) {
-            if file.limited {old_limited+=1;}
-            if file.risk {old_risk+=1;}
-        }
+    for file in map_iter_values(old_files) {
+        if file.limited {old_limited+=1;}
+        if file.risk {old_risk+=1;}
     }
     let rules=mcp_index_rules()?;
     let scan=mcp_flag(mcp_member(ws.config,"security",json.parse("{}")?),"scan_prompt_injection",true)?;

@@ -107,7 +107,7 @@ fn mcp_syntax_facts(text repo,text path_name,text source) -> list<McpSyntaxFact>
                             for target in mcp_syntax_names(child,false,18446744073709551615) {if target!=name {put(targets,target,true);}}
                         }
                     }
-                    for target in map_keys(targets) {push(out,mcp_syntax_fact(repo,path_name,language,node,"implementation",kind,name,some(target),some(fact.id),signature));}
+                    for target in map_iter_keys(targets) {push(out,mcp_syntax_fact(repo,path_name,language,node,"implementation",kind,name,some(target),some(fact.id),signature));}
                 }
             } else if cli_one_of(node.kind,["call_expression","method_invocation","macro_invocation"]) {
                 let mut target=mcp_syntax_field(node,"function");

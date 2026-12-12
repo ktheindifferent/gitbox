@@ -25,9 +25,7 @@ fn mcp_churn_order(McpNamedChurn row) -> int {
 }
 fn mcp_sort_churn(map<text,McpChurn> values,int limit) -> list<McpNamedChurn> {
     let mut rows=list<McpNamedChurn>();
-    for name in map_keys(values) {
-        if let some(item)=map_get(values,name) {push(rows,McpNamedChurn(name,item));}
-    }
+    for name, item in values {push(rows, McpNamedChurn(name, item));}
     return sorted_by(rows,mcp_churn_order,limit);
 }
 fn mcp_repository_ownership(McpWorkspace ws,json.Value args) -> result<json.Value> {
@@ -128,8 +126,7 @@ fn mcp_cochange_analysis(McpWorkspace ws,json.Value args) -> result<json.Value> 
         }
     }
     let mut companions=list<McpCompanion>();
-    for path_name in map_keys(counts) {
-        let count=option_unwrap_or(map_get(counts,path_name),0);
+    for path_name, count in counts {
         push(companions,McpCompanion(path_name,count,math.real(count)/math.real(analyzed)));
     }
     let selected=sorted_by(companions,mcp_companion_order,limit);

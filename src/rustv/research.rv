@@ -21,12 +21,7 @@ fn document_failed(ConversionStats prior, text reason) -> ConversionStats {
 
 fn conversion_summary(ConversionStats stats) -> text {
     let mut counts=list<text>();
-    for reason in map_keys(stats.reasons) {
-        match map_get(stats.reasons,reason) {
-            some(count) {push(counts,text_join([reason,int_text(count)],"="));}
-            none() {}
-        }
-    }
+    for reason, count in stats.reasons {push(counts, text_join([reason, int_text(count)], "="));}
     let detail=if list_len(counts)>0 {text_join([" (",text_join(counts,", "),")"],"")} else {""};
     return text_join([int_text(stats.documents)," documents converted, ",int_text(stats.failures)," document failures",detail,", ",int_text(stats.binaries)," binaries summarized, "],"");
 }

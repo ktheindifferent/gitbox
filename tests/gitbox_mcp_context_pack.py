@@ -54,6 +54,12 @@ def run(binary, workspace, home, sdk):
             if event=="PostToolUse":
                 assert data["invalidated"] and not data["refresh_scheduled"]
             hooks.append((event,context))
+        history = [f"routing {i}" for i in range(21)]
+        for query in [*history, history[-1]]:
+            reply = tool("get_context", **{**opts, "query": query}, context_id=ident)
+            assert not reply["isError"], reply
+        status = tool("context_status", context_id=ident)["structuredContent"]["contexts"][0]
+        assert status["queries"] == history[-20:], status["queries"]
         assert tool("close_context", context_id=ident)["structuredContent"]["closed"]==1
         def evidence(rows):
             return [(r["repository"], r["path"], r["start_line"], r["end_line"], r["content"]) for r in rows]

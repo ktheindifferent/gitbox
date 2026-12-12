@@ -137,7 +137,7 @@ fn mcp_corpus(list<McpIndexedFile> files) -> McpCorpus {
         for chunk in file.chunks {
             documents+=1;
             tokens+=chunk.token_count;
-            for term in map_keys(chunk.frequencies) {put(df,term,option_unwrap_or(map_get(df,term),0)+1);}
+            for term in map_iter_keys(chunk.frequencies) {put(df,term,option_unwrap_or(map_get(df,term),0)+1);}
         }
     }
     return McpCorpus(documents,tokens,df);
@@ -192,8 +192,7 @@ fn mcp_expansions(list<McpIndexedFile> files,McpCorpus corpus,list<text> query) 
         let row=option_unwrap_or(map_take(co,source),map<text,int>());
         let source_df=math.real(option_unwrap_or(map_get(corpus.frequencies,source),1));
         let mut neighbors=list<McpExpansion>();
-        for neighbor in map_keys(row) {
-            let n=option_unwrap_or(map_get(row,neighbor),0);
+        for neighbor, n in row {
             if n<2 {continue;}
             let target_df=math.real(option_unwrap_or(map_get(corpus.frequencies,neighbor),1));
             let confidence=math.narrow(math.real(n)/math.sqrt64(source_df*target_df));

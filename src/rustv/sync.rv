@@ -267,7 +267,7 @@ fn sync_source(Forge forge, SyncOptions options, SyncSummary previous) -> result
         if options.prune || fs.exists(loose)? || fs.exists(packed)? {
             let mut archived=forge;archived.only_archived=true;
             let old=discover_account(archived,true)?;
-            for name in map_keys(old.names) {put(remote_names,name,true);}
+            for name in map_iter_keys(old.names) {put(remote_names,name,true);}
             let mut known=map<text,bool>();
             for row in discovered.rows {put(known,row.full_name,true);}
             for item in excluded {put(known, item.row.full_name, true);}

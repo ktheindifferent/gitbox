@@ -32,7 +32,7 @@ fn mcp_impact(McpWorkspace ws,json.Value args,McpRetrievalState state) -> result
     for file in index.files {
         let lower=text.ascii_lower(file.path);
         if text_contains(lower,"test") || text_contains(lower,"spec") {
-            let mut keep=false;for stem in map_keys(stems) {if text_contains(lower,stem) {keep=true;break;}}
+            let mut keep=false;for stem in map_iter_keys(stems) {if text_contains(lower,stem) {keep=true;break;}}
             if keep {for chunk in file.chunks {push(tests,McpLikelyTest(file.repository,file.path,chunk.start,"test path resembles a changed file"));if list_len(tests)==limit {break;}}}
         }
         if list_len(tests)==limit {break;}

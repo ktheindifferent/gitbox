@@ -57,14 +57,7 @@ fn mcp_global_index(McpWorkspace ws,McpRetrievalState state) -> result<McpGlobal
 }
 fn mcp_build_global(McpWorkspace ws,McpRetrievalState state,bool force,option<McpIndexControl> control) -> result<McpGlobalIndex> {
     let stats=mcp_index_controlled_stats(ws,force,control)?;
-    let mut files=list<McpIndexedFile>();
-    for repo in ws.repositories {
-        let mut paths=list<text>();
-        for key in map_keys(stats.entries) {if let some(file)=map_get(stats.entries,key) {if file.repository==repo.name {push(paths,file.path);}}}
-        for relative in mcp_index_order(paths) {
-            if let some(file)=map_get(stats.entries,json.encode_record([repo.name,relative])?) {push(files,file);}
-        }
-    }
+    let files = mcp_ordered_files(stats.entries, ws.repositories)?;
     let index=McpGlobalIndex(stats,files);
     task.cache_put(state.global,"index",index);
     return ok(index);
@@ -91,7 +84,7 @@ fn mcp_adaptive_search(McpWorkspace ws,McpRetrievalState state,text query,option
         }
     }
     let mut learned=list<McpExpansion>();
-    for key in map_keys(expansions) {if let some(weight)=map_get(expansions,key) {push(learned,McpExpansion(key,weight));}}
+    for key, weight in expansions {push(learned,McpExpansion(key,weight));}
     let hits=mcp_merge_hits(all,limit);
     let trace=McpRetrievalTrace(query,mode,repository,routes,mcp_loaded_names(state),warm,cold,list_len(all),list_len(hits),time.monotonic_ms()-start);
     task.cache_put(state.snapshots,"trace",json.value(trace)?);

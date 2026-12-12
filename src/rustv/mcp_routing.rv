@@ -78,15 +78,11 @@ fn mcp_route(McpWorkspace ws,McpRetrievalState state,text query,option<text> sel
 }
 fn mcp_store_shard(McpRetrievalState state,McpRepository repo,McpIndexStats stats) -> result<McpLoadedShard> {
     let name=repo.name;
-    let mut paths=list<text>();
-    let mut entries=stats.entries;
-    for key in map_keys(entries) {if let some(entry)=map_get(entries,key) {push(paths,entry.path);}}
-    let mut ordered=list<McpIndexedFile>();
-    let mut postings=map<text,bool>();
-    for relative in mcp_index_order(paths) {
-        if let some(entry)=map_take(entries,json.encode_record([name,relative])?) {
-            for chunk in entry.chunks {for word in map_keys(chunk.frequencies) {put(postings,word,true);}}
-            push(ordered,entry);
+    let ordered = mcp_ordered_files(stats.entries, [repo])?;
+    let mut postings = map<text,bool>();
+    for entry in ordered {
+        for chunk in entry.chunks {
+            for word in map_iter_keys(chunk.frequencies) {put(postings, word, true);}
         }
     }
     task.cache_put(state.shards,name,McpShard(repo,stats,ordered,postings));
