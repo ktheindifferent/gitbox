@@ -29,23 +29,23 @@ fn service_command(list<path> args) -> result<int> {
             else {push(job,path("--no-default-config"));}
         }
         let installed=service.install_on_login("gitbox-sync","--rustv-service-worker",job,60,300,[path("service"),path("start")])?;
-        print("installed gitbox-sync.timer");
+        io.write_line("installed gitbox-sync.timer")?;
         return ok(0);
     }
     if count!=2 && !(count==4 && path_text(args[2])?=="--config") {return err("expected service start|status|remove [--config FILE]");}
     if action=="status" {
         let status=service.status("gitbox-sync")?;
-        print(text_join(["gitbox-sync.timer",status]," "));
+        io.write_line(text_join(["gitbox-sync.timer",status]," "))?;
         return ok(if text.starts_with(status,"active ") {0} else {3});
     }
     if action=="remove" || action=="uninstall" {
         let removed=service.remove("gitbox-sync")?;
-        print("removed gitbox-sync.timer");
+        io.write_line("removed gitbox-sync.timer")?;
         return ok(0);
     }
     if action=="start" {
         let started=service.start("gitbox-sync","--rustv-service-worker")?;
-        print("started gitbox-sync.timer");
+        io.write_line("started gitbox-sync.timer")?;
         return ok(0);
     }
     return err("expected service install, start, status or remove");
@@ -64,22 +64,22 @@ fn credential_command(list<path> args) -> result<int> {
     let dir=vault_directory(config);
     if action=="list" {
         let names=vault.names(dir)?;
-        for name in names {print(name);}
+        for name in names {io.write_line(name)?;}
         return ok(0);
     }
     let name=path_text(args[2])?;
     if action=="store" {
         let secret=option_unwrap_or(io.secret_line(text_join(["Enter secret for ",name,":"],""))?,"");
         vault.set(dir,name,text.trim_end(secret))?;
-        print(text_join(["stored",name]," "));
+        io.write_line(text_join(["stored",name]," "))?;
     } else if action=="get" {
         match vault.get(dir,name)? {
-            some(secret) {print(secret);}
+            some(secret) {io.write_line(secret)?;}
             none() {return err(text_join(["credential",json.encode_record(name)?,"was not found"]," "));}
         }
     } else {
-        if vault.delete(dir,name)? {print(text_join(["deleted",name]," "));}
-        else {print(text_join(["credential",name,"did not exist"]," "));}
+        if vault.delete(dir,name)? {io.write_line(text_join(["deleted",name]," "))?;}
+        else {io.write_line(text_join(["credential",name,"did not exist"]," "))?;}
     }
     return ok(0);
 }

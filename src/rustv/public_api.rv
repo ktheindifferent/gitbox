@@ -39,6 +39,6 @@ fn public_api_command(list<path> args) -> result<int> {
         let request:LibraryTraining=json.decode(body)?;
         value=await_rust(gitbox_storage.scan_value(request.paths,request.contents))?;
     } else {return err("unknown or incomplete library operation");}
-    print(json.encode(value));
+    io.write_line(json.encode(value))?;
     return ok(0);
 }

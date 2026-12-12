@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use std io;
 use std document;
 use std fs;
 use std text;
@@ -9,6 +10,6 @@ fn extract_file(path sdk, path input) -> result<int> {
     if list_len(parts) < 2 {return err("document requires a file extension");}
     let data = fs.read_bounded(input, 67108864)?;
     let value = document.extract(sdk, parts[list_len(parts)-1], data)?;
-    print(text.trim(value));
+    io.write_line(text.trim(value))?;
     return ok(0);
 }

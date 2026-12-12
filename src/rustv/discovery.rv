@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use std io;
 use std env;
 use std encoding;
 use std fs;
@@ -194,7 +195,7 @@ fn last_discovery_page(http.Response response) -> option<int> {
 }
 fn report_discovery(Forge config,bool syncing,int completed,int latest,int discovered,option<int> pages,option<int> total) -> result<int> {
     if config.output_json && syncing {
-        print(json.encode_record(DiscoveryProgress("discovery",config.source_name,completed,pages,latest,discovered,total))?);
+        io.write_line(json.encode_record(DiscoveryProgress("discovery",config.source_name,completed,pages,latest,discovered,total))?)?;
     } else {
         let mut last="?";
         let mut expected="?";
@@ -202,8 +203,8 @@ fn report_discovery(Forge config,bool syncing,int completed,int latest,int disco
         match total {some(n) {expected=int_text(n);} none() {}}
         let message=text_join(["discover ",int_text(discovered),"/",expected," repositories (",int_text(completed),"/",last," pages; latest page ",int_text(latest),")"],"");
         if config.output_json {stderr(message);} else {
-            print(message);
-            match total {some(n) {if n>=10000 && completed==1 {print("large source: this sync may take a long time; Ctrl-C is safe and rerunning resumes existing repositories");}} none() {}}
+            io.write_line(message)?;
+            match total {some(n) {if n>=10000 && completed==1 {io.write_line("large source: this sync may take a long time; Ctrl-C is safe and rerunning resumes existing repositories")?;}} none() {}}
         }
     }
     return ok(0);
@@ -456,21 +457,21 @@ fn list_source(Forge config) -> result<int> {
     let discovered = discover_account(config,false)?;
     let rows = discovered.rows;
     if discovered.total == 0 {
-        if !config.output_json {print(text_join(["source",config.source_name]," "));print("No repositories found.");}
+        if !config.output_json {io.write_line(text_join(["source",config.source_name]," "))?;io.write_line("No repositories found.")?;}
         return ok(0);
     }
     if config.output_json {
-        print("[");
+        io.write_line("[")?;
         let mut i = 0;
         for row in rows {
             i = i + 1;
             let comma = if i < list_len(rows) {","} else {""};
-            print(text_join(["  ",json.encode_record(row)?,comma],""));
+            io.write_line(text_join(["  ",json.encode_record(row)?,comma],""))?;
         }
-        print("]");
+        io.write_line("]")?;
     } else {
-        print(text_join(["source",config.source_name]," "));
-        for row in rows {print(text_join([row.full_name,row.preferred_url],"\t"));}
+        io.write_line(text_join(["source",config.source_name]," "))?;
+        for row in rows {io.write_line(text_join([row.full_name,row.preferred_url],"\t"))?;}
     }
     return ok(0);
 }

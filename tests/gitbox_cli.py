@@ -94,6 +94,18 @@ with tempfile.TemporaryDirectory() as temp:
         assert b"gitbox " + command.encode() + b" " in extended
     assert b"--git-credential-origin" in extended
 
+    # Close the read end before starting the writer, so this check is
+    # independent of process scheduling or pipe capacity.
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as sink:
+        for args in (["--help"], ["donate"], ["config", "path"]):
+            result = subprocess.run([binary, *args], env=env, cwd=temp,
+                                    input=b"", stdout=sink, stderr=subprocess.PIPE, timeout=10)
+            assert result.returncode == 1, (args, result)
+            assert result.stderr.startswith(b"gitbox: ") and result.stderr.count(b"\n") == 1, result
+            assert b"panic" not in result.stderr, result
+
     if len(sys.argv) > 2:
         assert reference, "report requires GITBOX_REFERENCE_CLI"
         def measure(program):

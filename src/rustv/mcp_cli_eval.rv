@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use std io;
 use std encoding;
 use std fs;
 use std json;
@@ -104,6 +105,6 @@ fn mcp_eval(McpWorkspace ws,path questions,int limit) -> result<int> {
     }
     let routing=McpEvalAdaptive(mcp_eval_fraction(adaptive_matched,n),adaptive_ranks/math.real(n),mcp_eval_fraction(routed,n),mcp_eval_latency(latencies),mcp_eval_latency(warm_times));
     let report=McpEvalReport(n,limit,mcp_eval_fraction(matched,n),ranks/math.real(n),dcg/math.real(n),mcp_eval_fraction(lexical_count,n),mcp_eval_fraction(semantic_count,n),mcp_eval_fraction(valid,citations),McpEvalSelection(tool_cases,mcp_eval_fraction(tools_correct,tool_cases)),routing,results);
-    print(json.encode_record_pretty(json.value(report)?)?);
+    io.write_line(json.encode_record_pretty(json.value(report)?)?)?;
     return ok(0);
 }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use std io;
 use std fs;
 use std git;
 use std json;
@@ -45,9 +46,9 @@ fn mcp_doctor_report(McpWorkspace ws,bool as_json) -> result<int> {
     let flags=mcp_member(ws.config,"security",json.parse("{}")?);
     let security=McpDoctorSecurity(mcp_flag(flags,"redact_secrets",true)?,mcp_flag(flags,"scan_prompt_injection",true)?,true,false);
     let report=McpDoctorReport(healthy,"0.1.0","2025-11-25",ws.target,git_count,artifact,metrics.daemon_running,registered,git_version,codex_version,cache,metrics,["rust","python","javascript","typescript","tsx","go","java","c","cpp"],security,warnings,advisories);
-    if as_json {print(json.encode_record_pretty(json.value(report)?)?);}
+    if as_json {io.write_line(json.encode_record_pretty(json.value(report)?)?)?;}
     else {
-        print(text_join(["Gitbox MCP doctor: ",if healthy {"healthy"} else {"attention recommended"},"\nRepositories: ",int_text(git_count)," Git + ",int_text(artifact)," artifact source(s)\nDaemon: ",if metrics.daemon_running {"running"} else {"stopped"},"\nCodex registration: ",if registered {"found"} else {"not found"},"\nCache: ",int_text(cache.current_files)," current files, ",int_text(cache.changed_or_new_files)," changed/new, ",int_text(cache.deleted_files)," deleted, ",int_text(cache.budget_limited_files)," budget-limited\n",mcp_report_lines("Warnings",warnings),"\n",mcp_report_lines("Advisories",advisories)],""));
+        io.write_line(text_join(["Gitbox MCP doctor: ",if healthy {"healthy"} else {"attention recommended"},"\nRepositories: ",int_text(git_count)," Git + ",int_text(artifact)," artifact source(s)\nDaemon: ",if metrics.daemon_running {"running"} else {"stopped"},"\nCodex registration: ",if registered {"found"} else {"not found"},"\nCache: ",int_text(cache.current_files)," current files, ",int_text(cache.changed_or_new_files)," changed/new, ",int_text(cache.deleted_files)," deleted, ",int_text(cache.budget_limited_files)," budget-limited\n",mcp_report_lines("Warnings",warnings),"\n",mcp_report_lines("Advisories",advisories)],""))?;
     }
     return ok(0);
 }

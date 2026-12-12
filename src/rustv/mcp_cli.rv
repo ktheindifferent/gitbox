@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Command grammar and usage from Gitbox ff387de src/mcp.rs.
+use std io;
 use std fs;
 use std json;
 use std text;
@@ -162,7 +163,7 @@ fn mcp_parse_cli(list<path> arguments) -> result<McpCliOptions> {
 
 fn mcp_cli(list<path> arguments) -> result<int> {
     let options=mcp_parse_cli(arguments)?;
-    if options.command=="help" {print(mcp_usage());return ok(0);}
+    if options.command=="help" {io.write_line(mcp_usage())?;return ok(0);}
     let target=options.paths[0];
     if options.command=="serve" {return mcp_serve(target,options.profile);}
     if options.command=="hook" {return mcp_hook(target);}

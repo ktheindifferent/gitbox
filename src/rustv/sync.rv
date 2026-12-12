@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use std io;
 use std fs;
 use std env;
 use std git;
@@ -26,16 +27,16 @@ fn checkout_progress(Forge forge,ListedRepo row,path target,text state,text mess
     let location=fs.display(target);
     if forge.output_json {return sync_event(forge,"repo",row.full_name,state,location,message);}
     let name=row.full_name;
-    if state=="would_clone" {print(text_join(["clone",row.preferred_url,location]," "));}
-    else if state=="would_sync" {print(text_join(["sync",location]," "));}
-    else if state=="would_lfs_pull" {print(text_join(["lfs pull",location]," "));}
-    else if state=="lfs_pulling" {print(text_join(["lfs pull",name]," "));}
-    else if state=="backing_up" || state=="would_backup" {print(text_join(["backup",name]," "));}
-    else if state=="cloning" {print(text_join(["clone",name]," "));}
-    else if state=="fetching" {print(text_join(["fetch",name]," "));}
-    else if state=="fast_forwarding" {print(text_join(["fast-forward",name]," "));}
-    else if state=="up_to_date" {print(text_join(["ok",name]," "));}
-    else if state=="skipped" {print(text_join(["skip",name,"because",message]," "));}
+    if state=="would_clone" {io.write_line(text_join(["clone",row.preferred_url,location]," "))?;}
+    else if state=="would_sync" {io.write_line(text_join(["sync",location]," "))?;}
+    else if state=="would_lfs_pull" {io.write_line(text_join(["lfs pull",location]," "))?;}
+    else if state=="lfs_pulling" {io.write_line(text_join(["lfs pull",name]," "))?;}
+    else if state=="backing_up" || state=="would_backup" {io.write_line(text_join(["backup",name]," "))?;}
+    else if state=="cloning" {io.write_line(text_join(["clone",name]," "))?;}
+    else if state=="fetching" {io.write_line(text_join(["fetch",name]," "))?;}
+    else if state=="fast_forwarding" {io.write_line(text_join(["fast-forward",name]," "))?;}
+    else if state=="up_to_date" {io.write_line(text_join(["ok",name]," "))?;}
+    else if state=="skipped" {io.write_line(text_join(["skip",name,"because",message]," "))?;}
     return ok(0);
 }
 fn checkout_result(Forge forge,ListedRepo row,path target,text status) -> result<int> {
@@ -246,7 +247,7 @@ fn sync_account(list<path> arguments) -> result<int> {
 fn sync_source(Forge forge, SyncOptions options, SyncSummary previous) -> result<SyncSummary> {
     let mut summary=previous;
     if forge.output_json {let event=sync_event(forge,"source","","","","")?;}
-    else {print(text_join(["source",forge.source_name]," "));}
+    else {io.write_line(text_join(["source",forge.source_name]," "))?;}
     let mut credentials=none();
     if forge.git_credential_origin!="" && !options.dry_run {
         if forge.scope!="account" {return err("Git credentials require account scope");}
@@ -281,7 +282,7 @@ fn sync_source(Forge forge, SyncOptions options, SyncSummary previous) -> result
     }
     if discovered.total==0 {
         if forge.output_json {let event=sync_event(forge,"source_empty","","","","No repositories found.")?;}
-        else {print("No repositories found.");}
+        else {io.write_line("No repositories found.")?;}
     }
     let mut dataset_lock=none();
     let mut legacy_lock=none();

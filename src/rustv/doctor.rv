@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use std io;
 use std document;
 use std http;
 use std json;
@@ -20,31 +21,31 @@ fn doctor(list<path> arguments) -> result<int> {
     let sources=account_sources(arguments,false)?;
     for source in sources {if source.output_json {return err("--json only applies to sync and list");}}
     let mut failed=0;
-    print("gitbox doctor");
-    print("ok git and HTTP transports linked from the RustV SDK");
+    io.write_line("gitbox doctor")?;
+    io.write_line("ok git and HTTP transports linked from the RustV SDK")?;
     for forge in sources {
-        print(text_join(["source",forge.source_name]," "));
-        print(text_join(["ok provider",forge.provider]," "));
-        print(text_join(["ok api",forge.base]," "));
-        print(text_join(["ok clone mode",if forge.https {"https"} else {"ssh"}]," "));
+        io.write_line(text_join(["source",forge.source_name]," "))?;
+        io.write_line(text_join(["ok provider",forge.provider]," "))?;
+        io.write_line(text_join(["ok api",forge.base]," "))?;
+        io.write_line(text_join(["ok clone mode",if forge.https {"https"} else {"ssh"}]," "))?;
         match forge_headers(forge) {
             ok(headers) {
-                if forge.token_command!="" {print("ok token command");} else {print(text_join(["ok token env",forge.token_env]," "));}
+                if forge.token_command!="" {io.write_line("ok token command")?;} else {io.write_line(text_join(["ok token env",forge.token_env]," "))?;}
                 match check_api(forge,headers) {
-                    ok(count) {print(text_join(["ok API reachable; parsed",int_text(count),"repository record(s) on first page"]," "));}
-                    err(reason) {failed=failed+1;print(text_join(["fail",reason]," "));}
+                    ok(count) {io.write_line(text_join(["ok API reachable; parsed",int_text(count),"repository record(s) on first page"]," "))?;}
+                    err(reason) {failed=failed+1;io.write_line(text_join(["fail",reason]," "))?;}
                 }
             }
-            err(reason) {failed=failed+1;print(text_join(["fail token",reason]," "));}
+            err(reason) {failed=failed+1;io.write_line(text_join(["fail token",reason]," "))?;}
         }
         if forge.documents {
             match document.profile(sdk_path()) {
-                ok(profile) {print(text_join(["ok document engine inventory",profile]," "));}
-                err(reason) {failed=failed+1;print(text_join(["fail document engine inventory",reason],": "));}
+                ok(profile) {io.write_line(text_join(["ok document engine inventory",profile]," "))?;}
+                err(reason) {failed=failed+1;io.write_line(text_join(["fail document engine inventory",reason],": "))?;}
             }
         }
     }
-    if failed==0 {print("Done. doctor found no problems.");return ok(0);}
-    print(text_join(["Done. doctor found",int_text(failed),"problem(s)."]," "));
+    if failed==0 {io.write_line("Done. doctor found no problems.")?;return ok(0);}
+    io.write_line(text_join(["Done. doctor found",int_text(failed),"problem(s)."]," "))?;
     return ok(1);
 }

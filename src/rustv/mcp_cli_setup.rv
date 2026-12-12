@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use std io;
 use std fs;
 use std encoding;
 use std json;
@@ -116,7 +117,7 @@ fn mcp_setup_project(path project_target,path exe,path target,McpCliOptions opti
     let created=fs.create_dirs(directory)?;
     let wrote=fs.replace_text_preserving_mode(file,changed)?;
     stderr(text_join(["[gitbox-mcp] wrote trusted project registration to ",fs.display(file)],""));
-    print(text_join(["Codex will load project-scoped MCP configuration only when ",fs.display(project)," is trusted."],""));
+    io.write_line(text_join(["Codex will load project-scoped MCP configuration only when ",fs.display(project)," is trusted."],""))?;
     return ok(());
 }
 fn mcp_setup(path target,McpCliOptions options) -> result<int> {
@@ -128,9 +129,9 @@ fn mcp_setup(path target,McpCliOptions options) -> result<int> {
     if options.scope=="project" {
         let registered=mcp_setup_project(option_unwrap_or(options.project,ws.root),exe,ws.target,options)?;
     } else {let registered=mcp_setup_user(ws.target,exe,options)?;}
-    print(text_join(["Gitbox MCP ",json.encode_record(options.name)?," is registered for ",fs.display(ws.target)," (",int_text(list_len(ws.repositories))," repositories, ",options.profile," profile)."],""));
-    print("Start a new Codex session, or restart the current Codex client, to load it.");
-    if options.scope=="user" {print(text_join(["Inspect the registration with: codex mcp get ",options.name," --json"],""));}
-    else {print("Inspect the project registration in .codex/config.toml.");}
+    io.write_line(text_join(["Gitbox MCP ",json.encode_record(options.name)?," is registered for ",fs.display(ws.target)," (",int_text(list_len(ws.repositories))," repositories, ",options.profile," profile)."],""))?;
+    io.write_line("Start a new Codex session, or restart the current Codex client, to load it.")?;
+    if options.scope=="user" {io.write_line(text_join(["Inspect the registration with: codex mcp get ",options.name," --json"],""))?;}
+    else {io.write_line("Inspect the project registration in .codex/config.toml.")?;}
     return ok(0);
 }

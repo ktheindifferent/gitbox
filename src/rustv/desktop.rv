@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use std io;
 use std desktop;
 use std process;
 use std json;
@@ -35,7 +36,7 @@ fn desktop_command(list<path> args) -> result<int> {
     }
     if count==3 && path_text(args[1])?=="--session" {
         let session=desktop.virtual(sdk_path(),layout,args[2])?;
-        print(fs.display(fs.join(args[2],"display.sock")));
+        io.write_line(fs.display(fs.join(args[2],"display.sock")))?;
         return desktop_events(session);
     }
     let mut fb="";

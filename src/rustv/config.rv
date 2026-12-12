@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use std io;
 use std fs;
 use std env;
 use std text;
@@ -31,15 +32,15 @@ fn config_command(text action, list<path> arguments) -> result<int> {
     if list_len(arguments) == 2 { file = config_path()?; }
     else if list_len(arguments) == 4 && path_text(arguments[2])? == "--config" { file = arguments[3]; }
     else {return err("expected config path|init [--config PATH]");}
-    if action == "path" {print(fs.display(file)); return ok(0);}
+    if action == "path" {io.write_line(fs.display(file))?; return ok(0);}
     if action != "init" {return err(text_join(["unknown config command",action]," "));}
     match fs.parent(file) {
         some(parent) { let made = fs.create_dirs(parent)?; }
         none() {}
     }
     let created = fs.create_text(file,config_template())?;
-    print(fs.display(file));
-    print(if created {"created config"} else {"config already exists"});
+    io.write_line(fs.display(file))?;
+    io.write_line(if created {"created config"} else {"config already exists"})?;
     return ok(0);
 }
 fn config_template() -> text {

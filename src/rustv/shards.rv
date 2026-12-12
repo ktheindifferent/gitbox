@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use sdk gitbox_storage;
+use std io;
 use std fs;
 use std text;
 
@@ -23,7 +24,7 @@ fn report_shard(Forge forge, text status, path output, text message) -> result<i
     if status=="failed" {
         stderr(text_join(["fail parquet shard ",forge.source_name," -> ",file,": ",message],""));
     } else {
-        print(text_join(["parquet shard ",status," ",forge.source_name," -> ",file," (",message,")"],""));
+        io.write_line(text_join(["parquet shard ",status," ",forge.source_name," -> ",file," (",message,")"],""))?;
     }
     return ok(0);
 }

@@ -116,7 +116,7 @@ fn gui_base() -> result<path> {
 fn gui_command(list<path> argv) -> result<int> {
     let count=list_len(argv);
     if count==1 && (path_text(argv[0])?=="--help" || path_text(argv[0])?=="-h") {
-        print("Usage: gitbox-gtk [--session DIR | --snapshot PNG | --framebuffer DEVICE [--keyboard DEVICE] [--pointer DEVICE] | --quit]");
+        io.write_line("Usage: gitbox-gtk [--session DIR | --snapshot PNG | --framebuffer DEVICE [--keyboard DEVICE] [--pointer DEVICE] | --quit]")?;
         return ok(0);
     }
     let layout=gui_layout()?;
@@ -155,7 +155,7 @@ fn gui_command(list<path> argv) -> result<int> {
         let mut endpoint=fs.join(directory,"display.sock");
         if framebuffer!="" {endpoint=path(framebuffer);}
         let view=if framebuffer=="" {desktop.resume_virtual(sdk_path(),layout,directory)?} else {desktop.open(sdk_path(),layout,framebuffer,keyboard,pointer)?};
-        print(fs.display(endpoint));
+        io.write_line(fs.display(endpoint))?;
         let signals=task.signals();
         spawn gui_accept(listener,view,signals,endpoint);
         let result=gui_events(view,cli);
@@ -164,7 +164,7 @@ fn gui_command(list<path> argv) -> result<int> {
     }
     if let some(stream)=io.local_connect(socket,15000)? {
         let display=io.local_exchange_line(stream,"activate")?;
-        print(display);return ok(0);
+        io.write_line(display)?;return ok(0);
     }
     return err("Gitbox desktop exited during activation");
 }

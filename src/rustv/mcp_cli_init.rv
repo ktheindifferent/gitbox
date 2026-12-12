@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use std io;
 use std fs;
 use std json;
 use std text;
@@ -71,6 +72,6 @@ fn mcp_init_collection(path target,list<path> roots,bool force) -> result<int> {
     if list_len(rendered)==0 {push(rendered,".");}
     let wrote=fs.replace_text_preserving_mode(file,mcp_collection_toml(rendered)?)?;
     let workspace=mcp_workspace_open(file)?;
-    print(text_join(["Created ",fs.display(file)," with ",int_text(list_len(rendered))," root(s); ",int_text(list_len(workspace.repositories))," repositories are currently visible."],""));
+    io.write_line(text_join(["Created ",fs.display(file)," with ",int_text(list_len(rendered))," root(s); ",int_text(list_len(workspace.repositories))," repositories are currently visible."],""))?;
     return ok(0);
 }

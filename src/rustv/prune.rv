@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use sdk gitbox_storage;
+use std io;
 use std fs;
 use std text;
 
@@ -33,18 +34,18 @@ fn prune_local(Forge forge, SyncOptions options, map<text,bool> remote_names) ->
         if forge.output_json {
             let event = sync_event(forge, "prune", name, status, output, "")?;
         } else {
-            print(text_join([if options.confirm {"prune"} else {"prune-candidate"}, output], " "));
+            io.write_line(text_join([if options.confirm {"prune"} else {"prune-candidate"}, output], " "))?;
         }
     }
     let count = list_len(candidates);
     if count==0 {
         if forge.output_json {
             let event = sync_event(forge, "prune", "", "ok", "", "no local-only repositories")?;
-        } else {print("prune ok no local-only repositories");}
+        } else {io.write_line("prune ok no local-only repositories")?;}
     } else if !options.confirm {
         let message = text_join(["found", int_text(count), "local-only repository path(s); add --confirm-prune to remove them"], " ");
         if forge.output_json {let event = sync_event(forge, "prune", "", "found", "", message)?;}
-        else {print(text_join(["prune", message], " "));}
+        else {io.write_line(text_join(["prune", message], " "))?;}
     }
     return ok(count);
 }

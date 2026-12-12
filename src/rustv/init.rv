@@ -15,7 +15,7 @@ fn prompt_flag(text label) -> result<bool> {
         let answer=text.ascii_lower(prompt_setting(text_join([label," (y/N)"],""),"")?);
         if answer=="" || answer=="n" || answer=="no" {return ok(false);}
         if answer=="y" || answer=="yes" {return ok(true);}
-        print("answer yes or no");
+        io.write_line("answer yes or no")?;
     }
     return ok(false);
 }
@@ -40,10 +40,10 @@ fn interactive_init(list<path> arguments) -> result<int> {
     else {return err("init accepts only --config FILE");}
     let exists=fs.exists(file)?;
     if exists && !prompt_flag(text_join(["Overwrite existing config ",fs.display(file),"?"],""))? {
-        print(fs.display(file));print("left existing config unchanged");return ok(0);
+        io.write_line(fs.display(file))?;io.write_line("left existing config unchanged")?;return ok(0);
     }
-    print("gitbox init");
-    print("Tokens are not stored. Use environment variable names like GITHUB_TOKEN.");
+    io.write_line("gitbox init")?;
+    io.write_line("Tokens are not stored. Use environment variable names like GITHUB_TOKEN.")?;
     let name=prompt_setting("Source name","github")?;
     if !text.portable_name(name) || text.ascii_lower(name)==".gitbox" {return err("invalid configuration source name");}
     let mut source=default_forge("",name,true,false);
@@ -54,7 +54,7 @@ fn interactive_init(list<path> arguments) -> result<int> {
             command=default_token_command(provider);
             break;
         }
-        print("provider must be github, gitlab, or gitea");
+        io.write_line("provider must be github, gitlab, or gitea")?;
     }
     let api=if source.provider=="github" {"https://api.github.com"} else {if source.provider=="gitlab" {"https://gitlab.com/api/v4"} else {""}};
     while true {
@@ -65,7 +65,7 @@ fn interactive_init(list<path> arguments) -> result<int> {
             }
         } else {source.base=text.trim_end_slashes(prompt_setting("API URL",api)?);}
         if source.base!="" {break;}
-        print("gitea requires an API URL");
+        io.write_line("gitea requires an API URL")?;
     }
     source=finish_forge(source)?;
     if prompt_flag("Use a local token command instead of an environment variable?")? {
@@ -83,12 +83,12 @@ fn interactive_init(list<path> arguments) -> result<int> {
     }
     if source.archive || source.parquet {
         source.compress=prompt_flag("Use lossy code-only filtering for exports?")?;
-        if source.lfs {print("delete-after-export is unavailable with LFS because committed exports contain LFS pointers");}
+        if source.lfs {io.write_line("delete-after-export is unavailable with LFS because committed exports contain LFS pointers")?;}
         else {source.cleanup=prompt_flag("Delete each local checkout after all requested exports are verified?")?;}
     }
     match fs.parent(file) {some(dir) {let made=fs.create_dirs(dir)?;} none() {}}
     if exists {let written=fs.replace_text(file,render_source(source))?;}
     else {if !fs.create_text(file,render_source(source))? {return err("config appeared during setup");}}
-    print(fs.display(file));print("created config");
+    io.write_line(fs.display(file))?;io.write_line("created config")?;
     return ok(0);
 }

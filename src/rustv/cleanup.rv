@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use std io;
 use std fs;
 use std git;
 use std http;
@@ -198,7 +199,7 @@ fn prepare_resume(Forge forge,ListedRepo row,text raw,SyncOptions options,ShardS
             none() {return ok(none());}
         }
     }
-    if loose>0 && !forge.output_json {print(text_join(["resume verify ",row.full_name,": hashing ",int_text(loose)," existing loose export(s)"],""));}
+    if loose>0 && !forge.output_json {io.write_line(text_join(["resume verify ",row.full_name,": hashing ",int_text(loose)," existing loose export(s)"],""))?;}
     let mut local="";
     let mut exports=list<ResumeExport>();
     for item in inspected {
@@ -282,7 +283,7 @@ fn probe_head_job(ResumeProbe job) -> ProbedHead {return ProbedHead(job.name,pro
 fn report_resume_hit(Forge forge,ListedRepo row,path root,ResumeHit hit) -> result<int> {
     let message=text_join(["remote default-branch HEAD ",hit.head," exactly matches all verified requested exports; clone skipped"],"");
     if forge.output_json {let event=sync_event(forge,"repo",row.full_name,"already_exported",fs.display(fs.join(root,row.full_name)),message)?;}
-    else {print(text_join(["resume ",row.full_name,": ",message],""));}
+    else {io.write_line(text_join(["resume ",row.full_name,": ",message],""))?;}
     for output in hit.exports {
         let status=if output.status=="packed" {"unchanged"} else {output.status};
         let event=report_export(forge,output.kind,row.full_name,status,fs.display(output.file),output.note)?;
@@ -317,8 +318,8 @@ fn resume_batch(Forge forge,SyncOptions options,ShardState state,Discovery disco
     if count>0 {
         let range=text_join(["repositories ",int_text(start+1),"-",int_text(end)," of ",int_text(list_len(discovered.rows))],"");
         if !forge.output_json {
-            print(text_join(["resume check ",range,": ",int_text(exact)," locally verified export set(s), ",int_text(count-exact),
-                " shard-only candidate(s); probing ",int_text(count)," current remote HEAD(s) with ",int_text(count)," worker(s)"],""));
+            io.write_line(text_join(["resume check ",range,": ",int_text(exact)," locally verified export set(s), ",int_text(count-exact),
+                " shard-only candidate(s); probing ",int_text(count)," current remote HEAD(s) with ",int_text(count)," worker(s)"],""))?;
         }
         let group=task.group();
         for candidate in candidates {task.submit(group,ResumeProbe(candidate.row.full_name,candidate.row.clone_url,forge.base),probe_head_job);}
@@ -334,7 +335,7 @@ fn resume_batch(Forge forge,SyncOptions options,ShardState state,Discovery disco
                 }
                 none() {
                     if !forge.output_json {
-                        print(text_join(["resume remote HEAD probes: ",int_text(completed),"/",int_text(count)," complete for ",range],""));
+                        io.write_line(text_join(["resume remote HEAD probes: ",int_text(completed),"/",int_text(count)," complete for ",range],""))?;
                     }
                 }
             }
@@ -350,8 +351,8 @@ fn resume_batch(Forge forge,SyncOptions options,ShardState state,Discovery disco
         }
         if !forge.output_json {
             let verified=map_len(hits);
-            print(text_join(["resume remote HEAD probes complete for ",range,": ",int_text(verified)," exact match(es), ",
-                int_text(count-verified)," candidate(s) will sync normally"],""));
+            io.write_line(text_join(["resume remote HEAD probes complete for ",range,": ",int_text(verified)," exact match(es), ",
+                int_text(count-verified)," candidate(s) will sync normally"],""))?;
         }
     }
     let mut normal=list<PendingRepo>();
@@ -375,7 +376,7 @@ fn report_cleanup(Forge forge, SyncOptions options, ListedRepo row, text state, 
     let checkout = fs.display(fs.join(options.root, row.full_name));
     if forge.output_json {return sync_event(forge, "cleanup", row.full_name, state, checkout, message);}
     if message!="" {stderr(text_join(["delete-after-export ", state, " ", row.full_name, ": ", message], ""));}
-    else {print(text_join(["delete-after-export", state, row.full_name, "->", checkout], " "));}
+    else {io.write_line(text_join(["delete-after-export", state, row.full_name, "->", checkout], " "))?;}
     return ok(0);
 }
 

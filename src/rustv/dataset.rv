@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use sdk gitbox_storage;
+use std io;
 use std bytes;
 use std document;
 use std time;
@@ -221,7 +222,7 @@ fn dataset_command(list<path> arguments) -> result<int> {
     let metadata = encoding.text(fs.read_bounded(arguments[7],8388608)?)?;
     let outcome = write_dataset(arguments[1],arguments[2],path_text(arguments[3])?,path_text(arguments[4])?,path_text(arguments[5])?,path_text(arguments[6])?,metadata,compress,documents,binaries,ResearchPolicy(0,false))?;
     let stats=outcome.stats;
-    print(csv_row([stats.commit_id,int_text(stats.included_files),int_text(stats.excluded_files),int_text(stats.bytes)]));
+    io.write_line(csv_row([stats.commit_id,int_text(stats.included_files),int_text(stats.excluded_files),int_text(stats.bytes)]))?;
     return ok(0);
 }
 

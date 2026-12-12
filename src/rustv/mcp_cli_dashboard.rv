@@ -65,17 +65,17 @@ fn mcp_dashboard_html(McpTop s) -> text {
 fn mcp_dashboard(McpWorkspace ws,McpCliOptions options) -> result<int> {
     let mut last=mcp_top_snapshot(ws)?;
     if options.command=="top" && options.json_output {
-        print(json.encode_record_pretty(json.value(last)?)?);return ok(0);
+        io.write_line(json.encode_record_pretty(json.value(last)?)?)?;return ok(0);
     }
     if let some(file)=options.html {
         let wrote=fs.replace_text_with_mode(file,mcp_dashboard_html(last),0o600)?;
-        print(text_join(["Wrote private local Gitbox dashboard to ",fs.display(file)],""));
+        io.write_line(text_join(["Wrote private local Gitbox dashboard to ",fs.display(file)],""))?;
         return ok(0);
     }
     let interactive=options.command=="dashboard" && !options.once && io.stdout_terminal();
     while true {
         if interactive {let clear=io.write_text(encoding.text(hex"1b5b324a1b5b48")?)?;}
-        print(mcp_format_top(last));
+        io.write_line(mcp_format_top(last))?;
         if !interactive {break;}
         let sent=io.write_text("\nRefreshing every 2s; press Ctrl-C to exit.\n")?;
         sleep(2000);

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use std io;
 
 fn export_repository(list<path> args) -> result<int> {
     if list_len(args)!=2 {return err("usage: research_export CHECKOUT OUTPUT.parquet");}
@@ -6,8 +7,8 @@ fn export_repository(list<path> args) -> result<int> {
     let options=DatasetOptions(true,false,false,ResearchPolicy(4096,true));
     let outcome=write_dataset_with_options(args[0],args[1],metadata,options)?;
     match outcome.receipt {
-        some(receipt) {print(text_join(["filtered repository",receipt.description],": "));}
-        none() {print(text_join(["wrote",int_text(outcome.stats.bytes),"retained UTF-8 bytes"]," "));}
+        some(receipt) {io.write_line(text_join(["filtered repository",receipt.description],": "))?;}
+        none() {io.write_line(text_join(["wrote",int_text(outcome.stats.bytes),"retained UTF-8 bytes"]," "))?;}
     }
     return ok(0);
 }

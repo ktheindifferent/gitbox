@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use std io;
 use std fs;
 use std math;
 use std json;
@@ -498,20 +499,20 @@ fn mcp_index(path target,bool force) -> result<int> {
     let ws=mcp_workspace_open(target)?;
     if list_len(ws.repositories)==0 {return err(text_join(["no Git repositories were found for",fs.display(ws.target)]," "));}
     let stats=mcp_index_stats(ws,force)?;
-    print(text_join(["Indexed ",int_text(stats.status.repositories)," repositories, ",int_text(stats.files)," files, ",int_text(stats.chunks)," chunks, ",int_text(stats.symbols)," symbols, and ",int_text(stats.edges)," dependency edges (",int_text(stats.reused)," reused, ",int_text(stats.rebuilt)," rebuilt, ",int_text(stats.skipped_budget)," budget-limited) in ",mcp_index_seconds(stats.elapsed_ms),"s.\nCache: ",stats.status.cache_path],""));
+    io.write_line(text_join(["Indexed ",int_text(stats.status.repositories)," repositories, ",int_text(stats.files)," files, ",int_text(stats.chunks)," chunks, ",int_text(stats.symbols)," symbols, and ",int_text(stats.edges)," dependency edges (",int_text(stats.reused)," reused, ",int_text(stats.rebuilt)," rebuilt, ",int_text(stats.skipped_budget)," budget-limited) in ",mcp_index_seconds(stats.elapsed_ms),"s.\nCache: ",stats.status.cache_path],""))?;
     return ok(0);
 }
 fn mcp_status(path target,bool as_json) -> result<int> {
     let ws=mcp_workspace_open(target)?;
     let stats=mcp_build_index(ws,mcp_index_cache_path(ws)?,false,false)?;
     let status=stats.status;
-    if as_json {print(json.encode_record_pretty(status)?);return ok(0);}
-    print(text_join(["Gitbox MCP index for ",status.target,"\nRepositories: ",int_text(status.repositories),"\nCache: ",status.cache_path," (",if status.cache_exists {"present"} else {"missing"},")"],""));
-    if let some(reason)=status.cache_error {print(text_join(["Cache warning:",reason]," "));}
-    print(text_join(["Hot segment: ",if status.hot_cache_exists {"present"} else {"missing"}," (",int_text(status.hot_cache_bytes/1048576)," MiB)"],""));
-    print(text_join(["Files: ",int_text(status.current_files)," current, ",int_text(status.unchanged_files)," unchanged, ",int_text(status.changed_or_new_files)," changed/new, ",int_text(status.deleted_files)," deleted, ",int_text(status.budget_limited_files)," budget-limited"],""));
-    print(text_join(["Limits: ",int_text(status.max_index_files)," files, ",int_text(status.max_index_bytes)," UTF-8 bytes, ",int_text(status.max_index_chunks)," chunks"],""));
-    print(text_join(["Prompt-injection risk labels: ",int_text(status.prompt_injection_files)," file(s)\nWorktree fingerprint: ",status.worktree_fingerprint],""));
+    if as_json {io.write_line(json.encode_record_pretty(status)?)?;return ok(0);}
+    io.write_line(text_join(["Gitbox MCP index for ",status.target,"\nRepositories: ",int_text(status.repositories),"\nCache: ",status.cache_path," (",if status.cache_exists {"present"} else {"missing"},")"],""))?;
+    if let some(reason)=status.cache_error {io.write_line(text_join(["Cache warning:",reason]," "))?;}
+    io.write_line(text_join(["Hot segment: ",if status.hot_cache_exists {"present"} else {"missing"}," (",int_text(status.hot_cache_bytes/1048576)," MiB)"],""))?;
+    io.write_line(text_join(["Files: ",int_text(status.current_files)," current, ",int_text(status.unchanged_files)," unchanged, ",int_text(status.changed_or_new_files)," changed/new, ",int_text(status.deleted_files)," deleted, ",int_text(status.budget_limited_files)," budget-limited"],""))?;
+    io.write_line(text_join(["Limits: ",int_text(status.max_index_files)," files, ",int_text(status.max_index_bytes)," UTF-8 bytes, ",int_text(status.max_index_chunks)," chunks"],""))?;
+    io.write_line(text_join(["Prompt-injection risk labels: ",int_text(status.prompt_injection_files)," file(s)\nWorktree fingerprint: ",status.worktree_fingerprint],""))?;
     return ok(0);
 }
 

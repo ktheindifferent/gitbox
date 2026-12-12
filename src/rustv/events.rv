@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use std io;
 use std json;
 
 json struct SyncSummary(text event, int cloned, int pulled, int up_to_date, int skipped, int archives_written, int parquet_written, int parquet_filtered, int parquet_shards_written, int parquet_rows_sharded, int parquet_rows_superseded, int parquet_parts_rewritten, int parquet_inputs_removed, int checkouts_deleted, int export_failed, int parquet_shard_failed, int cleanup_failed, int failed);
@@ -10,25 +11,25 @@ fn sync_event(Forge forge,text event,text repo,text status,text file,text messag
             push(fields,text_join([json.encode_record(field[0])?,json.encode_record(field[1])?],":"));
         }
     }
-    print(text_join(["{",text_join(fields,","),"}"],""));
+    io.write_line(text_join(["{",text_join(fields,","),"}"],""))?;
     return ok(0);
 }
 fn report_export(Forge forge,text kind,text repo,text status,text file,text message) -> result<int> {
     if forge.output_json {return sync_event(forge,kind,repo,status,file,message);}
     let line=text_join([kind,status,repo,"->",file]," ");
-    if message=="" {print(line);}
-    else {print(text_join([line," (",message,")"],""));}
+    if message=="" {io.write_line(line)?;}
+    else {io.write_line(text_join([line," (",message,")"],""))?;}
     return ok(0);
 }
 fn print_summary(SyncSummary stats, bool output_json) -> result<int> {
-    if output_json {print(json.encode_record(stats)?);}
+    if output_json {io.write_line(json.encode_record(stats)?)?;}
     else {
-        print(text_join(["Done. cloned: ",int_text(stats.cloned),", pulled: ",int_text(stats.pulled),", up-to-date: ",int_text(stats.up_to_date),
+        io.write_line(text_join(["Done. cloned: ",int_text(stats.cloned),", pulled: ",int_text(stats.pulled),", up-to-date: ",int_text(stats.up_to_date),
             ", skipped: ",int_text(stats.skipped),", archives: ",int_text(stats.archives_written),", parquet: ",int_text(stats.parquet_written),
             ", filtered: ",int_text(stats.parquet_filtered),", parquet-shards: ",int_text(stats.parquet_shards_written),", rows-sharded: ",int_text(stats.parquet_rows_sharded),
             ", rows-superseded: ",int_text(stats.parquet_rows_superseded),", parts-rewritten: ",int_text(stats.parquet_parts_rewritten),
             ", loose-parquet-removed: ",int_text(stats.parquet_inputs_removed),", deleted: ",int_text(stats.checkouts_deleted),", export-failed: ",
-            int_text(stats.export_failed),", shard-failed: ",int_text(stats.parquet_shard_failed),", cleanup-failed: ",int_text(stats.cleanup_failed),", failed: ",int_text(stats.failed)],""));
+            int_text(stats.export_failed),", shard-failed: ",int_text(stats.parquet_shard_failed),", cleanup-failed: ",int_text(stats.cleanup_failed),", failed: ",int_text(stats.failed)],""))?;
     }
     return ok(0);
 }
