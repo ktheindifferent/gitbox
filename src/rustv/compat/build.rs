@@ -10,6 +10,7 @@ fn main() {
     for name in [
         "RUSTV",
         "RUSTV_SDK",
+        "RUSTV_RUNTIME_SDK",
         "GITBOX_RUSTV_SOURCE",
         "GITBOX_RUSTV_BIN",
     ] {
