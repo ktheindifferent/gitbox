@@ -5,6 +5,7 @@ The fixture uses Paramiko, OpenSSH client tools, Git and Git LFS on the test hos
 """
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,6 +15,7 @@ from pathlib import Path
 import shlex
 import socketserver
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -98,6 +100,38 @@ def pure_download(channel):
         channel.sendall(status + b"0000")
 
 
+def forward_input(channel, stream):
+    try:
+        with stream:
+            while data := channel.recv(65536):
+                stream.write(data)
+                stream.flush()
+    except (EOFError, BrokenPipeError, ConnectionResetError):
+        # Either peer can finish the transfer first.
+        pass
+
+
+def close_channel(channel):
+    # A client can disconnect as soon as it receives the exit status.
+    with contextlib.suppress(EOFError, BrokenPipeError, ConnectionResetError):
+        channel.close()
+
+
+class SSHServer(socketserver.ThreadingTCPServer):
+    """Surface errors from request threads in the test process."""
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.errors = []
+
+    def handle_error(self, request, client_address):
+        self.errors.append(sys.exception())
+
+    def server_close(self):
+        super().server_close()  # Wait for outstanding handlers.
+        if self.errors:
+            raise self.errors[0]
+
+
 class GitSSH(socketserver.BaseRequestHandler):
     def handle(self):
         auth = KeyAuth(user_key)
@@ -113,38 +147,37 @@ class GitSSH(socketserver.BaseRequestHandler):
                 return
             args = auth.command
             ssh_commands.append(args)
-            if args == ["git-upload-pack", "/team/demo.git"]:
-                with subprocess.Popen(["git-upload-pack", bare], env=host_env,
-                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE) as pack:
-                    def send_input():
-                        try:
-                            while data := channel.recv(65536):
-                                pack.stdin.write(data)
-                                pack.stdin.flush()
-                        except (EOFError, OSError):
-                            pass
-                        finally:
-                            pack.stdin.close()
-                    threading.Thread(target=send_input, daemon=True).start()
+            # Closing the channel wakes recv(). Join its input thread before
+            # Popen.__exit__ can close the same stdin stream under a writer.
+            with contextlib.ExitStack() as session:
+                if args == ["git-upload-pack", "/team/demo.git"]:
+                    pack = session.enter_context(subprocess.Popen(
+                        ["git-upload-pack", bare], env=host_env,
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE))
+                    feeder = session.enter_context(ThreadPoolExecutor(max_workers=1))
+                    pending = feeder.submit(forward_input, channel, pack.stdin)
+                    session.callback(pending.result)
+                    session.callback(close_channel, channel)
                     while data := os.read(pack.stdout.fileno(), 65536):
                         channel.sendall(data)
                     status = pack.wait(10)
-            elif pure and args in (["git-lfs-transfer", "/team/demo.git", "download"],
-                                   ["git-lfs-transfer", "team/demo.git", "download"]):
-                status = pure_download(channel)
-            elif not pure and args in (["git-lfs-authenticate", "/team/demo.git", "download"],
-                          ["git-lfs-authenticate", "team/demo.git", "download"]):
-                issued_tickets.append(True)
-                ticket = {"href": base + "/lfs", "header": {"Authorization": "Bearer fixture"}}
-                channel.sendall(json.dumps(ticket).encode())
-                status = 0
-            else:
-                # This server implements the HTTP batch transfer authenticated
-                # over SSH. git-lfs also probes for the pure SSH protocol.
-                status = 127
-            channel.send_exit_status(status)
-            channel.shutdown_write()
-            channel.close()
+                else:
+                    session.callback(close_channel, channel)
+                    if pure and args in (["git-lfs-transfer", "/team/demo.git", "download"],
+                                         ["git-lfs-transfer", "team/demo.git", "download"]):
+                        status = pure_download(channel)
+                    elif not pure and args in (["git-lfs-authenticate", "/team/demo.git", "download"],
+                                               ["git-lfs-authenticate", "team/demo.git", "download"]):
+                        issued_tickets.append(True)
+                        ticket = {"href": base + "/lfs", "header": {"Authorization": "Bearer fixture"}}
+                        channel.sendall(json.dumps(ticket).encode())
+                        status = 0
+                    else:
+                        # This server implements the HTTP batch transfer authenticated
+                        # over SSH. git-lfs also probes for the pure SSH protocol.
+                        status = 127
+                channel.send_exit_status(status)
+                channel.shutdown_write()
             connection.join(5)
 
 
@@ -255,8 +288,7 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as cleanup:
     else:
         client_key.unlink()  # The isolated agent now holds the only client signing key.
     host_key = paramiko.RSAKey.generate(2048)
-    ssh = cleanup.enter_context(socketserver.ThreadingTCPServer(("127.0.0.1", 0), GitSSH))
-    ssh.daemon_threads = True
+    ssh = cleanup.enter_context(SSHServer(("127.0.0.1", 0), GitSSH))
     port = ssh.server_address[1]
     ssh_url = f"ssh://git@127.0.0.1:{port}/team/demo.git"
     known = (root / "selected host keys" if args.identity_file else ssh_dir / "known_hosts")

@@ -27,15 +27,15 @@ different owners do not collide.
 
 ## Build and install
 
-This branch targets the unreleased **RustV 0.0.2-dev** SDK on x86-64 GNU/Linux. Build [the pinned compiler and SDK](https://github.com/ktheindifferent/RustV/commit/66152df8d84d89b814f5f09a2a09ada833596783) once. The full SDK includes Git, Git LFS, the document converters and the desktop runtime. The published 0.0.1 SDK lacks the required language and storage APIs.
+This branch targets the unreleased **RustV 0.0.2-dev** SDK on x86-64 GNU/Linux. Build [the pinned compiler and SDK](https://github.com/ktheindifferent/RustV/commit/f664964596dea4301633c4c05d47b13b7b028749) once. The full SDK includes Git, Git LFS, the document converters and the desktop runtime. The published 0.0.1 SDK lacks the required language and storage APIs.
 
-The SDK build uses Rust, Cargo, GNU Make, Python 3 and Docker Buildx. See the [Linux toolchain guide](https://github.com/ktheindifferent/RustV/blob/66152df8d84d89b814f5f09a2a09ada833596783/docs/toolchain.md#multi-file-applications-and-the-linux-sdk) for host prerequisites. From the Gitbox checkout, run
+The SDK build uses Rust, Cargo, GNU Make, Python 3 and Docker Buildx. See the [Linux toolchain guide](https://github.com/ktheindifferent/RustV/blob/f664964596dea4301633c4c05d47b13b7b028749/docs/toolchain.md#multi-file-applications-and-the-linux-sdk) for host prerequisites. From the Gitbox checkout, run
 
 ```sh
 git clone https://github.com/ktheindifferent/RustV.git ../RustV-gitbox-sdk
-git -C ../RustV-gitbox-sdk checkout --detach 66152df8d84d89b814f5f09a2a09ada833596783
+git -C ../RustV-gitbox-sdk checkout --detach f664964596dea4301633c4c05d47b13b7b028749
 make -C ../RustV-gitbox-sdk sdk-linux-full
-export RUSTV_SDK="$HOME/.local/share/rustv/gitbox-002-66152df"
+export RUSTV_SDK="$HOME/.local/share/rustv/gitbox-002-f664964"
 mkdir -p "$RUSTV_SDK"
 tar -xzf ../RustV-gitbox-sdk/build/rustv-linux-full-sdk.tar.gz -C "$RUSTV_SDK"
 make check-sdk gitbox gitbox-gtk research-export
@@ -56,7 +56,7 @@ The test fixtures use Python 3.11 or later with PyArrow and Paramiko, Git, Git L
 | `make check-parity` | Builds the pinned Rust CLI and three reference exporters with Cargo, runs the application tests against them, then checks eight end-to-end sync scenarios. |
 | `make check-compat` | Runs the Rust consumer and command adapter tests with Cargo. |
 
-`make check-parity` reads [the Rust baseline at `ff387de`](https://github.com/ktheindifferent/gitbox/tree/ff387de951073b07bfa2bad1928157477d58687b) from Git history in a temporary directory. Your current branch and working files stay in place. For a shallow clone, pass `GITBOX_REFERENCE_CHECKOUT=/path/to/full/gitbox`. Reports in `build/gitbox-validation/` include the shared CLI comparisons and checks of checkout contents, file modes, export bytes, exit codes and output streams. Only clock-dependent index progress and elapsed time may vary. To use an existing Rust CLI for individual tests, set `GITBOX_REFERENCE_CLI` to its absolute path.
+`make check-parity` reads [the Rust baseline at `ff387de`](https://github.com/ktheindifferent/gitbox/tree/ff387de951073b07bfa2bad1928157477d58687b) from Git history in a temporary directory. Your current branch and working files stay in place. For a shallow clone, pass `GITBOX_REFERENCE_CHECKOUT=/path/to/full/gitbox`. Reports in `build/gitbox-validation/` include the shared CLI comparisons and checks of checkout contents, file modes, export bytes, exit codes and output streams. The eight scenarios allow only clock-dependent index progress and elapsed time to vary. The port also checks closed output pipes separately and reports write failures as ordinary CLI errors. To use an existing Rust CLI for individual tests, set `GITBOX_REFERENCE_CLI` to its absolute path.
 
 ## Current scope
 
