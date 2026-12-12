@@ -270,11 +270,11 @@ fn sync_source(Forge forge, SyncOptions options, SyncSummary previous) -> result
             for name in map_keys(old.names) {put(remote_names,name,true);}
             let mut known=map<text,bool>();
             for row in discovered.rows {put(known,row.full_name,true);}
-            for name in excluded {put(known,name,true);}
-            for name in old.excluded {
-                match map_get(known,name) {
-                    some(seen) {}
-                    none() {push(excluded,name);put(known,name,true);}
+            for item in excluded {put(known, item.row.full_name, true);}
+            for item in old.excluded {
+                if !map_contains(known, item.row.full_name) {
+                    push(excluded, item);
+                    put(known, item.row.full_name, true);
                 }
             }
         }
@@ -305,6 +305,7 @@ fn sync_source(Forge forge, SyncOptions options, SyncSummary previous) -> result
         let batch=resume_batch(forge,options,index,discovered,start,end)?;
         start=end;
         summary.skipped=summary.skipped+batch.skipped;
+        let mut retirements = list<PendingRetirement>();
         for pending in batch.normal {
             let row=pending.row;
             let repo_path=fs.join(options.root,row.full_name);
@@ -330,7 +331,8 @@ fn sync_source(Forge forge, SyncOptions options, SyncSummary previous) -> result
                 summary.skipped=summary.skipped+1;
                 if status!="would_sync" && status!="would_clone" {continue;}
             }
-            let failed_before_exports=summary.failed;
+            let failed_before_exports = summary.failed;
+            let mut deferred: option<ReceiptUpdate> = none();
             for kind in ["archive","parquet"] {
                 if (kind=="archive" && !options.archive) || (kind=="parquet" && !options.parquet) {continue;}
                 let mut export_path=fs.display(export_file(options.root,row.full_name,kind)?);
@@ -350,11 +352,8 @@ fn sync_source(Forge forge, SyncOptions options, SyncSummary previous) -> result
                                 if result.status=="written" {
                                     if kind=="archive" {summary.archives_written=summary.archives_written+1;} else {summary.parquet_written=summary.parquet_written+1;}
                                 } else if result.status=="filtered" || result.status=="filtered_unchanged" {
-                                    summary.parquet_filtered=summary.parquet_filtered+1;
-                                    summary.parquet_shards_written=summary.parquet_shards_written+result.shards;
-                                    summary.parquet_rows_superseded=summary.parquet_rows_superseded+result.superseded;
-                                    summary.parquet_parts_rewritten=summary.parquet_parts_rewritten+result.rewritten;
-                                    if result.superseded>0 {index=reload_shards(index,options)?;}
+                                    summary.parquet_filtered += 1;
+                                    deferred = result.pending;
                                 }
                             }
                             err(reason) {event_status="failed";message=reason;summary.export_failed=summary.export_failed+1;summary.failed=summary.failed+1;}
@@ -365,30 +364,27 @@ fn sync_source(Forge forge, SyncOptions options, SyncSummary previous) -> result
                 if event_status=="failed" && !forge.output_json {stderr(text_join([row.full_name,message],": "));}
                 else {let event=report_export(forge,kind,row.full_name,event_status,export_path,message)?;}
             }
-            if options.cleanup && failed_before_exports==summary.failed {
-                let checkout=fs.checked_join(options.root,row.full_name)?;
-                let mut state="would_delete";
-                let mut message="";
-                if options.dry_run && status=="would_sync" {
-                    match check_cleanup_eligibility(checkout,row) {
-                        ok(valid) {}
-                        err(reason) {state="would_retain";message=reason;}
-                    }
-                } else if !options.dry_run {
-                    match map_get(discovered.metadata,row.full_name) {
-                        some(raw) {
-                            match cleanup_export(forge,row,raw,checkout,options,index) {
-                                ok(removed) {state="deleted";summary.checkouts_deleted=summary.checkouts_deleted+1;}
-                                err(reason) {state="failed";message=reason;summary.cleanup_failed=summary.cleanup_failed+1;summary.failed=summary.failed+1;}
-                            }
-                        }
-                        none() {return err("missing repository metadata");}
-                    }
+            let ready = failed_before_exports==summary.failed;
+            if let some(update) = deferred {
+                push(retirements, PendingRetirement(row, update, ready));
+                if options.cleanup {
+                    let event = report_cleanup(forge, options, row, "pending",
+                        "waiting for the older active Parquet shard row to be durably retired")?;
                 }
-                if forge.output_json {let event=sync_event(forge,"cleanup",row.full_name,state,fs.display(checkout),message)?;}
-                else if message!="" {stderr(text_join(["delete-after-export ",state," ",row.full_name,": ",message],""));}
-                else {print(text_join(["delete-after-export",state,row.full_name,"->",fs.display(checkout)]," "));}
+            } else if options.cleanup {
+                if ready {
+                    let raw = option_ok_or(map_get(discovered.metadata, row.full_name), "missing repository metadata")?;
+                    summary = cleanup_after_exports(forge, options, index, row, raw, status=="would_sync", summary)?;
+                } else {
+                    let event = report_cleanup(forge, options, row, "retained",
+                        "one or more requested exports were not verified")?;
+                }
             }
+        }
+        if list_len(retirements)>0 {
+            let finished = finish_retirements(forge, options, index, summary, retirements, discovered.metadata)?;
+            index = finished.state;
+            summary = finished.summary;
         }
     }
     if options.prune && map_len(remote_names)>0 && previous.failed==summary.failed {

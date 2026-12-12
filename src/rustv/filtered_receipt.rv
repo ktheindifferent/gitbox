@@ -182,17 +182,20 @@ fn make_filtered_snapshot(ReceiptPrefix id, list<ReceiptFinding> findings, int m
     let filter = ReceiptPublicReason(id.research_profile, reason);
     return ok(some(FilteredSnapshot(canonical.content, filter, description, filtered_message(row)?)));
 }
-fn store_filtered_snapshot(path file,FilteredSnapshot receipt) -> result<unit> {
-    let parent=usable_parent(file)?;
-    if fs.link_kind(parent)?!="directory" {return err(text_join(["filtered receipt directory ",fs.display(parent)," is not a safe directory"],""));}
-    let kind=fs.link_kind(file)?;
-    if kind!="file" && kind!="missing" {return err(text_join(["refusing to replace non-regular filtered receipt path ",fs.display(file)],""));}
-    return fs.replace_text_with_mode(file,receipt.content,384);
-}
-fn clear_filtered_snapshot(path file,text source,text provider,text account,text repo) -> result<unit> {
-    if !fs.entry_exists(file)? {return ok(());}
-    let stamp=fs.file_stamp(file)?;
-    let row=read_filtered_snapshot(file,stamp)?;
+
+struct StoredReceipt(path file, fs.FileStamp stamp, ReceiptWire row);
+
+fn existing_receipt(path file, text source, text provider, text account, text repo) -> result<option<StoredReceipt>> {
+    if !fs.entry_exists(file)? {return ok(none());}
+    let stamp = fs.file_stamp(file)?;
+    let row = read_filtered_snapshot(file, stamp)?;
     let owner = check_receipt_owner(row, source, provider, account, repo)?;
-    return fs.remove_stamped(file,stamp);
+    return ok(some(StoredReceipt(file, stamp, row)));
+}
+
+fn clear_filtered_snapshot(path file, text source, text provider, text account, text repo) -> result<unit> {
+    if let some(prior) = existing_receipt(file, source, provider, account, repo)? {
+        return fs.remove_stamped(file, prior.stamp);
+    }
+    return ok(());
 }

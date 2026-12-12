@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// A batch can contain several repositories backed by the same immutable
+// shard. Remove their rows in one copy-on-write transaction, reload the
+// index once, then finalize each receipt and any requested checkout cleanup.
+use sdk gitbox_storage;
+use std fs;
+
+struct PendingRetirement(ListedRepo row, ReceiptUpdate update, bool cleanup_allowed);
+struct RetirementBatch(ShardState state, SyncSummary summary);
+
+fn rewrite_exclusions(Forge forge, SyncOptions options, list<text> names, bool selection) -> result<gitbox_storage.Stats> {
+    let root = fs.checked_join(options.root, ".gitbox/parquet")?;
+    let parts = fs.checked_join(options.root, ".gitbox/parquet-shards")?;
+    let purpose = if selection {"retiring rows excluded by the current repository selection policy"}
+        else {"physically retiring filtered repository rows"};
+    let started = report_shard(forge, "rewriting", parts, purpose)?;
+    let stats = await_rust(gitbox_storage.retire_packed(root, forge.base, forge.provider, forge.source_name, names))?;
+    let message = text_join([int_text(stats.superseded), if selection {" excluded"} else {""},
+        " rows retired, ", int_text(stats.rewritten), " parts rewritten, ", int_text(stats.shards),
+        " replacement parts, ", int_text(stats.bytes), " bytes"], "");
+    let done = report_shard(forge, "rewritten", parts, message)?;
+    return ok(stats);
+}
+
+fn retirement_failure(Forge forge, SyncOptions options, PendingRetirement item, text reason) -> result<int> {
+    let name = item.row.full_name;
+    if forge.output_json {
+        let event = sync_event(forge, "parquet", name, "failed", fs.display(item.update.file), reason)?;
+    } else {stderr(text_join(["fail parquet ", name, ": ", reason], ""));}
+    if options.cleanup {
+        let kept = report_cleanup(forge, options, item.row, "retained", "older active Parquet shard rows were not retired")?;
+    }
+    return ok(0);
+}
+
+fn finish_retirements(Forge forge, SyncOptions options, ShardState index, SyncSummary prior,
+    list<PendingRetirement> pending, map<text,text> metadata) -> result<RetirementBatch> {
+    let mut summary = prior;
+    let mut names = list<text>();
+    for item in pending {push(names, item.row.full_name);}
+    match rewrite_exclusions(forge, options, names, false) {
+        err(reason) {
+            let parts = fs.checked_join(options.root, ".gitbox/parquet-shards")?;
+            let event = report_shard(forge, "failed", parts, reason)?;
+            summary.parquet_shard_failed += 1;
+            summary.failed += list_len(pending);
+            summary.export_failed += list_len(pending);
+            for item in pending {
+                let message = text_join(["filtered row retirement failed: ", reason], "");
+                let failed = retirement_failure(forge, options, item, message)?;
+            }
+            return ok(RetirementBatch(index, summary));
+        }
+        ok(stats) {
+            summary.parquet_shards_written += stats.shards;
+            summary.parquet_rows_superseded += stats.superseded;
+            summary.parquet_parts_rewritten += stats.rewritten;
+        }
+    }
+    let refreshed = reload_shards(index, options)?;
+    for item in pending {
+        let name = item.row.full_name;
+        let output = export_file(options.root, name, "parquet")?;
+        let mut failure = "";
+        if has_active_row(refreshed, forge, name) {
+            failure = "filtered receipt cannot be finalized because an older shard row remains active";
+        } else if let err(reason) = finalize_receipt(item.update, output) {
+            failure = reason;
+        }
+        if failure!="" {
+            summary.failed += 1;
+            summary.export_failed += 1;
+            let failed = retirement_failure(forge, options, item, failure)?;
+            continue;
+        }
+        let event = report_export(forge, "parquet", name, "filtered_finalized", fs.display(item.update.file),
+            "older active shard rows were durably retired")?;
+        if options.cleanup {
+            if item.cleanup_allowed {
+                let raw = option_ok_or(map_get(metadata, name), "missing repository metadata")?;
+                summary = cleanup_after_exports(forge, options, refreshed, item.row, raw, false, summary)?;
+            } else {
+                let kept = report_cleanup(forge, options, item.row, "retained", "another requested export was not verified")?;
+            }
+        }
+    }
+    return ok(RetirementBatch(refreshed, summary));
+}

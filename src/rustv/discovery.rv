@@ -132,7 +132,9 @@ fn repository_row(Forge config, json.Value value) -> result<ListedRepo> {
     let preferred = if !config.https && ssh_url != "" {ssh_url} else {clone_url};
     return ok(ListedRepo(config.source_name,name,clone_url,ssh_url,preferred,bool_field(value,"archived")));
 }
-struct Discovery(list<ListedRepo> rows, map<text,text> metadata, list<text> excluded, map<text,bool> names, int total);
+struct ExcludedRepo(int position, ListedRepo row, text raw, text reason);
+fn exclusion_position(ExcludedRepo item) -> int {return item.position;}
+struct Discovery(list<ListedRepo> rows, map<text,text> metadata, list<ExcludedRepo> excluded, map<text,bool> names, int total);
 
 fn forge_headers(Forge config) -> result<map<text,text>> {
     let mut headers = map<text,text>();
@@ -162,7 +164,7 @@ fn forge_headers(Forge config) -> result<map<text,text>> {
     }
     return ok(headers);
 }
-struct MetadataCandidate(Forge forge,ListedRepo row,text raw,json.Value value,map<text,text> headers);
+struct MetadataCandidate(Forge forge,ListedRepo row,text raw,json.Value value,map<text,text> headers,int position);
 fn assess_candidate(MetadataCandidate item) -> result<bool> {
     return selected_metadata(item.forge,item.row,item.value,item.headers);
 }
@@ -405,7 +407,7 @@ fn discover_account(Forge input,bool syncing) -> result<Discovery> {
     let mut inventory=inventory_pages(config,headers,syncing,address,first)?;
     let mut rows=list<ListedRepo>();
     let mut metadata=map<text,text>();
-    let mut excluded=list<text>();
+    let mut excluded=list<ExcludedRepo>();
     let mut seen_names=map<text,bool>();
     let mut candidates=list<MetadataCandidate>();
     let enrich=needs_metadata(config.metadata);
@@ -417,10 +419,14 @@ fn discover_account(Forge input,bool syncing) -> result<Discovery> {
                     match map_get(seen_names,row.full_name) {some(seen) {continue;} none() {}}
                     put(seen_names,row.full_name,true);
                     if !selected_repo(config.filters,row.full_name) {continue;}
-                    if config.only_archived || (!config.archived && row.archived) || record.empty {
-                        push(excluded,row.full_name);
+                    let position = map_len(seen_names);
+                    let archived = config.only_archived || (!config.archived && row.archived);
+                    if archived || record.empty {
+                        let reason = if archived {"repository is archived and --include-archived is not enabled"}
+                            else {"provider reports an empty repository with no committed HEAD"};
+                        if syncing {push(excluded, ExcludedRepo(position, row, record.raw, reason));}
                     } else if enrich {
-                        push(candidates,MetadataCandidate(config,row,record.raw,json.parse(record.raw)?,headers));
+                        push(candidates, MetadataCandidate(config, row, record.raw, json.parse(record.raw)?, headers, position));
                     } else {push(rows,row);put(metadata,row.full_name,record.raw);}
                 }
             }
@@ -429,14 +435,17 @@ fn discover_account(Forge input,bool syncing) -> result<Discovery> {
     }
     let total=map_len(seen_names);
     let decisions=task.parallel_map(candidates,assess_candidate);
-    let mut index=0;
-    for decision in decisions {
-        let item=candidates[index];
-        index+=1;
-        if decision? {push(rows,item.row);put(metadata,item.row.full_name,item.raw);}
-        else {push(excluded,item.row.full_name);}
+    for index, decision in decisions {
+        let item = candidates[index];
+        if decision? {push(rows, item.row); put(metadata, item.row.full_name, item.raw);}
+        else if syncing {
+            push(excluded, ExcludedRepo(item.position, item.row, item.raw,
+                "repository does not satisfy the current metadata filters"));
+        }
     }
-    return ok(Discovery(rows,metadata,excluded,seen_names,total));
+    // Metadata checks run in parallel. Emit exclusions in inventory order.
+    if enrich {excluded = sorted_by(excluded, exclusion_position);}
+    return ok(Discovery(rows, metadata, excluded, seen_names, total));
 }
 fn list_account(list<path> arguments) -> result<int> {
     let configs = account_sources(arguments,false)?;

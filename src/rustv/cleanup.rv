@@ -370,3 +370,39 @@ fn resume_batch(Forge forge,SyncOptions options,ShardState state,Discovery disco
     }
     return ok(ResumeBatch(normal,skipped));
 }
+
+fn report_cleanup(Forge forge, SyncOptions options, ListedRepo row, text state, text message) -> result<int> {
+    let checkout = fs.display(fs.join(options.root, row.full_name));
+    if forge.output_json {return sync_event(forge, "cleanup", row.full_name, state, checkout, message);}
+    if message!="" {stderr(text_join(["delete-after-export ", state, " ", row.full_name, ": ", message], ""));}
+    else {print(text_join(["delete-after-export", state, row.full_name, "->", checkout], " "));}
+    return ok(0);
+}
+
+fn cleanup_after_exports(Forge forge, SyncOptions options, ShardState index, ListedRepo row,
+    text raw, bool precheck, SyncSummary prior) -> result<SyncSummary> {
+    let mut summary = prior;
+    let checkout = fs.checked_join(options.root, row.full_name)?;
+    let mut state = "would_delete";
+    let mut message = "";
+    if options.dry_run {
+        if precheck {
+            if let err(reason) = check_cleanup_eligibility(checkout, row) {
+                state = "would_retain";
+                message = reason;
+            }
+        }
+    } else {
+        match cleanup_export(forge, row, raw, checkout, options, index) {
+            ok(removed) {state = "deleted"; summary.checkouts_deleted += 1;}
+            err(reason) {
+                state = "failed";
+                message = reason;
+                summary.cleanup_failed += 1;
+                summary.failed += 1;
+            }
+        }
+    }
+    let event = report_cleanup(forge, options, row, state, message)?;
+    return ok(summary);
+}

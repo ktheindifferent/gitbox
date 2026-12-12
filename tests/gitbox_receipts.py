@@ -110,6 +110,61 @@ def check(root, name, program, api):
     # Disabling the policy writes a real row and retires the stale receipt.
     events, summary = sync()
     assert summary["parquet_written"] == 1 and output.is_file() and not receipt.exists(), events
+    sidecar = output.with_name(f".{output.name}.manifest.json")
+    saved = output.read_bytes(), sidecar.read_bytes()
+    if name == "rustv":
+        if os.geteuid() != 0:
+            # The new receipt must be writable before giving up a valid row.
+            receipt.parent.chmod(0o500)
+            try:
+                sync(*size, "--delete-after-export", success=False)
+            finally:
+                receipt.parent.chmod(0o700)
+            assert (output.read_bytes(), sidecar.read_bytes()) == saved
+            assert not list(receipt.parent.iterdir())
+
+        # Retirement must not publish the staged receipt if the loose input
+        # fails validation. Also reject a manifest for another metadata hash.
+        sidecar.write_bytes(b"corrupt")
+        sync(*size, "--delete-after-export", success=False)
+        assert output.read_bytes() == saved[0] and not list(receipt.parent.iterdir())
+        output.unlink()
+        other = json.loads(saved[1])
+        other["fingerprint"] = other["fingerprint"][:-40] + "0" * 40
+        sidecar.write_text(json.dumps(other))
+        sync(*size, "--delete-after-export", success=False)
+        assert json.loads(sidecar.read_bytes()) == other and not list(receipt.parent.iterdir())
+        sidecar.write_bytes(saved[1])
+    else:
+        output.unlink()
+
+    # Resume after a loose file disappeared but its verified v2 manifest
+    # survived. The next run should use the receipt without rewriting it.
+    events, _ = sync(*size)
+    assert events[-1]["status"] == "filtered" and not sidecar.exists()
+    assert not output.exists() and receipt.read_bytes() == results[0][0]
+    assert [e["status"] for e in sync(*size)[0]] == ["filtered_unchanged"]
+
+    # Recreate a packed row from before an interrupted retirement. A verified
+    # receipt must remove the old logical row before reporting a cache hit.
+    packed = ("--parquet-shard",)
+    _, summary = sync(*packed)
+    assert summary["parquet_rows_sharded"] == 1 and not receipt.exists(), summary
+    parts = mirror / ".gitbox/parquet-shards"
+    part, = parts.glob("part-*.parquet")
+    manifest = part.with_name(f".{part.name}.manifest.json")
+    old_part = part.read_bytes(), manifest.read_bytes()
+    _, summary = sync(*packed, *size)
+    assert summary["parquet_rows_superseded"] == 1 and not part.exists(), summary
+    stamp = receipt.stat()
+    part.write_bytes(old_part[0])
+    manifest.write_bytes(old_part[1])
+    events, summary = sync(*packed, *size)
+    assert [e["status"] for e in events] == ["filtered_unchanged", "filtered_finalized"], events
+    assert events[-1]["message"] == "older active shard rows were durably retired"
+    assert summary["parquet_rows_superseded"] == summary["parquet_filtered"] == 1, summary
+    assert not list(parts.glob("part-*.parquet")) and not manifest.exists()
+    assert receipt.stat().st_ino == stamp.st_ino and receipt.stat().st_mtime_ns == stamp.st_mtime_ns
     return results
 
 
@@ -132,4 +187,4 @@ with tempfile.TemporaryDirectory() as temp, ExitStack() as resources:
     actual = check(root, "rustv", Path(sys.argv[1]).resolve(), api)
     if reference := os.getenv("GITBOX_REFERENCE_CLI"):
         assert actual == check(root, "rust", Path(reference).resolve(), api)
-print("Filtered receipt bytes, normalization, local reuse and rejection checks passed.")
+print("Filtered receipts, repeat sync, failed writes and shard retirement passed.")

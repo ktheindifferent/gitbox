@@ -107,16 +107,44 @@ pub fn exclude(
         } else {
             Default::default()
         };
-        Ok(Stats {
-            p_shards: stats.shards_written as u64,
-            p_rows: 0,
-            p_bytes: stats.output_bytes,
-            p_superseded: stats.rows_superseded as u64,
-            p_rewritten: stats.parts_rewritten as u64,
-            p_removed: 0,
-        })
+        Ok(retirement_stats(stats))
     }))
 }
+
+fn retirement_stats(stats: shard::ShardRetireStats) -> Stats {
+    Stats {
+        p_shards: stats.shards_written as u64,
+        p_rows: 0,
+        p_bytes: stats.output_bytes,
+        p_superseded: stats.rows_superseded as u64,
+        p_rewritten: stats.parts_rewritten as u64,
+        p_removed: 0,
+    }
+}
+
+/// Rewrite a shared shard only once when a sync batch excludes multiple rows.
+/// This never removes loose outputs, which must be verified separately.
+pub fn retire_packed(
+    root: PathBuf,
+    source: String,
+    provider: String,
+    source_name: String,
+    names: rustv_std::RvList<String>,
+) -> TaskFuture<Result<Stats, String>> {
+    Box::pin(worker(move || {
+        let keys = names
+            .elements()
+            .map(|repo_path| shard::ShardRepositoryKey {
+                source: source.clone(),
+                provider: provider.clone(),
+                source_name: source_name.clone(),
+                repo_path,
+            })
+            .collect::<Vec<_>>();
+        shard::retire_repository_rows(&root, &keys).map(retirement_stats)
+    }))
+}
+
 pub fn has_inputs(root: PathBuf) -> TaskFuture<Result<bool, String>> {
     Box::pin(worker(move || shard::has_loose_parquet_files(&root)))
 }
