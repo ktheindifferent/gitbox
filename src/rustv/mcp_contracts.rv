@@ -7,7 +7,7 @@ use std regex;
 json struct McpContract(text repository,text path,text kind,text name,int line);
 fn mcp_safe_label(text value) -> bool {
     if value=="" || text.byte_len(value)>512 || text.has_control(value) || mcp_sanitize(value).count>0 || mcp_opaque_token(value) {return false;}
-    if let ok(parts)=text.split_once(value,"://") {let authority=text_split(parts[1],"/")[0];if text_contains(authority,"@") && text_contains(authority,":") {return false;}}
+    if let ok(parts)=text.split_once(value,"://") {let authority=text.first_segment(parts[1],"/");if text_contains(authority,"@") && text_contains(authority,":") {return false;}}
     return true;
 }
 fn mcp_xml_values(text source,text tag) -> list<text> {

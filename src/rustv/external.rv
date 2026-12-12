@@ -54,9 +54,9 @@ fn inventory_url(Forge config, text current, text target) -> result<text> {
     for part in text_split(config.owner, "/") {
         if !text.portable_name(part) {return err("invalid nested GitLab owner");}
     }
-    let endpoint = text_split(external_page(config, 1), "?")[0];
+    let endpoint = text.first_segment(external_page(config, 1), "?");
     let resolved = url.text(url.resolve(url.parse(current)?, target)?);
-    let candidate = text_split(resolved, "?")[0];
+    let candidate = text.first_segment(resolved, "?");
     if text_contains(resolved, "#") || text_join(text_split(candidate, "%2f"), "%2F") != endpoint {
         return err("continuation leaves the configured GitLab owner endpoint");
     }

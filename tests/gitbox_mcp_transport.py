@@ -26,7 +26,8 @@ def run(candidate, reference):
         def wait_running(process=None):
             for _ in range(100):
                 state = status()
-                if state['running']: return state
+                # The listener binds before the daemon publishes its PID file.
+                if state['running'] and state['pid'] is not None: return state
                 if process and process.poll() is not None: raise AssertionError(process.stderr.read())
                 time.sleep(.05)
             raise AssertionError('daemon failed to start')

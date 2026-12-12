@@ -38,11 +38,10 @@ fn mcp_eval_hits(list<McpSearchHit> hits,map<text,text> excluded,int limit) -> l
     return items;
 }
 fn mcp_eval_rank(list<McpSearchHit> hits,McpEvalCase entry) -> option<int> {
-    let mut n=0;
-    for hit in hits {
-        n+=1;for expected in entry.expected {
+    for index, hit in hits {
+        for expected in entry.expected {
             if let some(repo)=expected.repository {if repo!=hit.repository {continue;}}
-            if text.ends_with(hit.path,expected.path) {return some(n);}
+            if text.ends_with(hit.path,expected.path) {return some(index+1);}
         }
     }
     return none();
@@ -50,9 +49,8 @@ fn mcp_eval_rank(list<McpSearchHit> hits,McpEvalCase entry) -> option<int> {
 fn mcp_eval_summary(list<McpSearchHit> hits) -> list<McpEvalResult> {
     let mut out=list<McpEvalResult>();for hit in hits {push(out,McpEvalResult(hit.repository,hit.path,hit.start_line,mcp_round_score(hit.score)));}return out;
 }
-fn mcp_eval_number(int n) -> int {return n;}
 fn mcp_eval_latency(list<int> samples) -> McpLatency {
-    let n=list_len(samples);let ordered=sorted_by(samples,mcp_eval_number);
+    let n=list_len(samples);let mut ordered=samples;list_sort(ordered);
     return McpLatency(ordered[(n*50+99)/100-1],ordered[(n*95+99)/100-1],ordered[n-1]);
 }
 fn mcp_eval_fraction(int a,int b) -> f64 {return math.real(a)/math.real(if b==0 {1} else {b});}

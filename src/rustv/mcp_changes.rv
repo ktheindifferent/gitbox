@@ -49,7 +49,7 @@ fn mcp_patch_name(text line,text prefix) -> option<text> {
 }
 fn mcp_hunk_start(text raw,text prefix) -> option<int> {
     let part=text.strip_prefix(raw,prefix)?;
-    if let ok(number)=parse_int(text_split(part,",")[0]) {return some(number);}
+    if let ok(number)=parse_int(text.first_segment(part,",")) {return some(number);}
     return none();
 }
 fn mcp_symbol_change(McpWorkspace ws,McpIndexSymbol symbol,text file,text change) -> McpChangedSymbol {
@@ -189,7 +189,7 @@ fn mcp_version_impact(McpWorkspace ws,json.Value args,McpRetrievalState state) -
             push(edges,edge);put(affected,edge.from_repository,true);if list_len(edges)==limit {break;}
         }}
     }
-    let message=text_join(["Version impact ",base,"..",head,": ",int_text(list_len(changed))," changed repositories and ",int_text(list_len(map_keys(affected)))," dependent repositories."],"");
+    let message=text_join(["Version impact ",base,"..",head,": ",int_text(list_len(changed))," changed repositories and ",int_text(map_len(affected))," dependent repositories."],"");
     return mcp_success(message,json.value(McpVersionImpact(base,head,changed,map_keys(affected),edges,failed,"Only refs already present in each local repository are compared; no fetch or repository code execution occurs."))?);
 }
 

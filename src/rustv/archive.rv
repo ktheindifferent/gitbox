@@ -24,12 +24,7 @@ fn valid_relative(text name) -> bool {
 }
 fn safe_link(text name, text target) -> bool {
     if target == "" || text.starts_with(target, "/") || text_contains(target, "\\") || drive_prefix(target) { return false; }
-    let raw = encoding.bytes(target);
-    let mut i = 0;
-    while i < bytes.len(raw) {
-        if byte_at(raw,i) == 0 { return false; }
-        i = i + 1;
-    }
+    if bytes.contains(encoding.bytes(target), 0) { return false; }
     let mut depth = list_len(text_split(name,"/")) - 1;
     for part in text_split(target,"/") {
         if part == ".." {

@@ -61,7 +61,7 @@ fn mcp_diagnostics(McpWorkspace ws,json.Value args,McpRetrievalState state,optio
         engineering+=list_len(file.engineering_facts);
     }
     let corpus=mcp_corpus(index.files);
-    let semantic=McpSemanticCounts("local_distributional_v1",corpus.documents,list_len(map_keys(mcp_vocabulary(corpus))),false);
+    let semantic=McpSemanticCounts("local_distributional_v1",corpus.documents,map_len(mcp_vocabulary(corpus)),false);
     let mut warnings=list<text>();
     if cache.changed_or_new_files>0 || cache.deleted_files>0 {push(warnings,"cache changed while diagnostics ran; the next retrieval refreshes it");}
     if stats.prompt_injection_files>0 {push(warnings,text_join([int_text(stats.prompt_injection_files)," indexed files carry heuristic prompt-injection labels"],""));}

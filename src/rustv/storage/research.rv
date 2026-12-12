@@ -107,13 +107,11 @@ fn scan_item(text path_name, SharedText content) -> option<Finding> {
 fn scan_dataset(int retained, int minimum, bool dangerous, list<text> paths, list<text> contents) -> Decision {
     let mut findings=list<Finding>();
     if dangerous {
-        let mut index=0;
-        while index<list_len(paths) {
+        for index in 0..list_len(paths) {
             if let some(item)=scan_item(paths[index],share_text(contents[index])) {
                 push(findings,item);
                 if list_len(findings)==16 {break;}
             }
-            index+=1;
         }
     }
     return Decision(findings,list_len(findings)==0 && retained<minimum);

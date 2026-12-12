@@ -101,7 +101,7 @@ fn mcp_get_context(McpWorkspace ws,json.Value args,McpRetrievalState state) -> r
     let extra=mcp_context_supplement(ws,state,query,batch.trace.routes)?;
     let mut statuses=list<McpGitSnapshot>();
     if with_git {for candidate in ws.repositories {
-        if list_len(map_keys(relevant))==0 || option_unwrap_or(map_get(relevant,candidate.name),false) {
+        if map_len(relevant)==0 || option_unwrap_or(map_get(relevant,candidate.name),false) {
             if let ok(status)=mcp_git_status_snapshot(ws,candidate) {push(statuses,status);}
         }
         if list_len(statuses)==20 {break;}

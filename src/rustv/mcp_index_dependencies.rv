@@ -12,9 +12,9 @@ fn mcp_opaque_token(text value) -> bool {
     if text.byte_len(value)>=32 {
         let raw=encoding.bytes(value);
         if bytes.contains_any(raw,encoding.bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")) && bytes.contains_any(raw,encoding.bytes("0123456789")) {
-            let mut distinct=map<int,bool>();let mut k=0;
-            while k<bytes.len(raw) {put(distinct,bytes.index(raw,k),true);k+=1;}
-            if list_len(map_keys(distinct))>=10 {return true;}
+            let mut distinct=map<int,bool>();
+            for byte in raw {put(distinct,byte,true);}
+            if map_len(distinct)>=10 {return true;}
         }
     }
     return false;
@@ -23,17 +23,17 @@ fn mcp_graph_name(text source) -> option<text> {
     let mut value=text.trim(source);
     for suffix in [";",",","'","\""] {value=option_unwrap_or(text.strip_suffix(value,suffix),value);}
     for prefix in ["'","\"","node:"] {value=option_unwrap_or(text.strip_prefix(value,prefix),value);}
-    value=text_split(value,"#")[0];
+    value=text.first_segment(value,"#");
     if text.starts_with(value,"@") {
         let parts=text_split(value,"/");
         if list_len(parts)>=2 {value=text_join([parts[0],parts[1]],"/");}
-    } else {value=text_split(value,"::")[0];}
+    } else {value=text.first_segment(value,"::");}
     value=text.trim(value);
     while text.starts_with(value,"./") {value=option_unwrap_or(text.strip_prefix(value,"./"),value);}
     if value=="" || text.byte_len(value)>512 || text.has_control(value) || mcp_sanitize(value).count>0 {return none();}
     if mcp_opaque_token(value) {return none();}
     if let ok(parts)=text.split_once(value,"://") {
-        let authority=text_split(parts[1],"/")[0];
+        let authority=text.first_segment(parts[1],"/");
         if text_contains(authority,"@") && text_contains(authority,":") {return none();}
     }
     return some(text.ascii_lower(value));
@@ -129,10 +129,11 @@ fn mcp_index_dependencies(text path_name,text raw,list<text> lines) -> list<McpI
     for name in mcp_manifest_names(filename,raw) {
         if let some(dep)=mcp_graph_name(name) {put(found,text_join(["1",dep]," "),McpIndexDependency(dep,1,"manifest"));}
     }
-    let mut occurrences=list_len(map_keys(found));
-    let mut line=0;
-    while line<list_len(lines) && line<100000 {
-        let s=text.trim(lines[line]);line+=1;
+    let mut occurrences=map_len(found);
+    for index, source_line in lines {
+        if index==100000 {break;}
+        let line=index+1;
+        let s=text.trim(source_line);
         let mut declared=none();
         let mut number=line;
         if filename=="requirements.txt" && !text.starts_with(s,"#") && !text.starts_with(s,"-") {

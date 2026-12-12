@@ -256,7 +256,7 @@ fn standard_cli_arguments(list<path> raw) -> result<list<path>> {
 
     let mut result_args = [path(command)];
     if action != "" {push(result_args, path(action));}
-    for arg in operand {push(result_args, arg);}
+    list_extend(result_args, operand);
     if external_provider != "" {
         if !cli_seen(seen, "--external") {return err("external provider syntax requires --external");}
         if list_len(config) > 0 {return err("--external cannot be combined with --config");}
@@ -296,8 +296,8 @@ fn standard_cli_arguments(list<path> raw) -> result<list<path>> {
         if command == "credential" {return err("credential commands only accept --config PATH");}
         if command == "service" && action != "install" {return err("service remove/status only accept --config PATH");}
     }
-    for arg in positionals {push(result_args, arg);}
-    for arg in options {push(result_args, arg);}
-    for arg in config {push(result_args, arg);}
+    list_extend(result_args, positionals);
+    list_extend(result_args, options);
+    list_extend(result_args, config);
     return ok(result_args);
 }

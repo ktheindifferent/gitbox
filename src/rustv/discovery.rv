@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use std env;
-use std bytes;
 use std encoding;
 use std fs;
 use std http;
@@ -152,12 +151,8 @@ fn forge_headers(Forge config) -> result<map<text,text>> {
     if config.provider=="github" {put(headers,"X-GitHub-Api-Version","2022-11-28");}
     put(headers,"Accept","application/json");
     if token!="" {
-        let data = encoding.bytes(token);
-        let mut i = 0;
-        while i < bytes.len(data) {
-            let value = byte_at(data,i);
+        for value in encoding.bytes(token) {
             if value < 32 || value == 127 {return err("API token contains an invalid control character");}
-            i += 1;
         }
         if config.provider=="gitlab" {put(headers,"PRIVATE-TOKEN",token);}
         else {
@@ -432,7 +427,7 @@ fn discover_account(Forge input,bool syncing) -> result<Discovery> {
             none() {}
         }
     }
-    let total=list_len(map_keys(seen_names));
+    let total=map_len(seen_names);
     let decisions=task.parallel_map(candidates,assess_candidate);
     let mut index=0;
     for decision in decisions {

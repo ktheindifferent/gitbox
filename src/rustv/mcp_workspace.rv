@@ -234,8 +234,7 @@ fn mcp_workspace_open(path location) -> result<McpWorkspace> {
         let relative=mcp_relative(artifact,anchor)?;
         put(by_name,name,McpRepository(name,artifact,relative,tags,mcp_member(prefs,"weight",json.parse("1.0")?),true,none(),none()));
     }
-    let mut repositories=list<McpRepository>();
-    for key in map_keys(by_name) {if let some(repo)=map_get(by_name,key) {push(repositories,repo);}}
+    let repositories=map_values(by_name);
     return ok(McpWorkspace(target,anchor,roots,repositories,config));
 }
 fn mcp_has_repo(McpWorkspace ws,text name) -> bool {

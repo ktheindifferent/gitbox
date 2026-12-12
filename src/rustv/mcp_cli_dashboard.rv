@@ -6,10 +6,9 @@ use std json;
 use std text;
 
 fn mcp_pad(text value,int width,bool left) -> text {
-    let length=list_len(text_split(value,""))-2;
-    let mut padding="";
-    let mut n=length;
-    while n<width {padding=text_join([padding," "],"");n+=1;}
+    let length=text.char_count(value);
+    if length>=width {return value;}
+    let padding=text.repeat(" ",width-length);
     if left {return text_join([padding,value],"");}
     return text_join([value,padding],"");
 }

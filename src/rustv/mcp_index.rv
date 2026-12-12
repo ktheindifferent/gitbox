@@ -309,7 +309,7 @@ fn mcp_build_controlled_index(McpWorkspace ws,path cache_file,bool write,bool fo
     let mut generation=none();
     if old.generated>0 {generation=some(old.generated);}
     let mut old_files=old.files;
-    let old_count=list_len(map_keys(old_files));
+    let old_count=map_len(old_files);
     let mut old_limited=0;
     let mut old_risk=0;
     for key in map_keys(old_files) {
@@ -423,7 +423,7 @@ fn mcp_build_controlled_index(McpWorkspace ws,path cache_file,bool write,bool fo
         }
         remaining_files-=repo_files;remaining_bytes-=repo_bytes;remaining_chunks-=repo_chunks;remaining_repos-=1;
     }
-    let deleted=list_len(map_keys(old_files));
+    let deleted=map_len(old_files);
     let count=reused+rebuilt;
     let hot_file=mcp_hot_path(cache_file)?;let hot_bytes=mcp_hot_size(hot_file);
     let mut status=McpIndexStatus(fs.display(ws.target),fs.display(source_cache),source_exists,fs.display(hot_file),hot_bytes!=none(),option_unwrap_or(hot_bytes,0),warning,generation,total_repos,limits.files,limits.bytes,limits.chunks,old_count,current,unchanged,current-unchanged,deleted,old_limited,old_risk,fingerprint);

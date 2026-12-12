@@ -28,9 +28,7 @@ fn mcp_sort_churn(map<text,McpChurn> values,int limit) -> list<McpNamedChurn> {
     for name in map_keys(values) {
         if let some(item)=map_get(values,name) {push(rows,McpNamedChurn(name,item));}
     }
-    let mut selected=list<McpNamedChurn>();
-    for row in sorted_by(rows,mcp_churn_order) {if list_len(selected)==limit {break;} push(selected,row);}
-    return selected;
+    return sorted_by(rows,mcp_churn_order,limit);
 }
 fn mcp_repository_ownership(McpWorkspace ws,json.Value args) -> result<json.Value> {
     mcp_argument_keys(args,["repository","revision","path","commit_limit","limit"])?;
@@ -134,8 +132,7 @@ fn mcp_cochange_analysis(McpWorkspace ws,json.Value args) -> result<json.Value> 
         let count=option_unwrap_or(map_get(counts,path_name),0);
         push(companions,McpCompanion(path_name,count,math.real(count)/math.real(analyzed)));
     }
-    let mut selected=list<McpCompanion>();
-    for row in sorted_by(companions,mcp_companion_order) {if list_len(selected)==limit {break;} push(selected,row);}
+    let selected=sorted_by(companions,mcp_companion_order,limit);
     let message=text_join(["Analyzed ",int_text(analyzed)," commits touching ",name,"/",file,"; found ",int_text(list_len(selected))," recurring companion paths."],"");
     return mcp_success(message,json.value(McpCochange(name,revision,file,analyzed,selected))?);
 }
@@ -191,22 +188,21 @@ fn mcp_recommend_tests(McpWorkspace ws,json.Value args) -> result<json.Value> {
     let mut areas=map<text,bool>();
     for item in changed {
         for token in mcp_tokenize(item) {if !cli_one_of(token,["src","lib","main","index"]) {put(tokens,token,true);}}
-        put(areas,text_split(item,"/")[0],true);
+        put(areas,text.first_segment(item,"/"),true);
     }
     let mut candidates=list<McpSuggestedTest>();
     for item in mcp_files(repo)? {
         if !mcp_test_name(item) || !mcp_path_allowed(ws,item) {continue;}
         let mut seen=map<text,bool>();
         for term in mcp_tokenize(item) {if let some(exists)=map_get(tokens,term) {put(seen,term,true);}}
-        let overlap=list_len(map_keys(seen));
+        let overlap=map_len(seen);
         let mut reasons=["test-like path"];
         let mut score=overlap*4+1;
         if overlap>0 {push(reasons,text_join([int_text(overlap)," changed-path term matches"],""));}
-        if let some(found)=map_get(areas,text_split(item,"/")[0]) {score+=2;push(reasons,"same top-level area");}
+        if let some(found)=map_get(areas,text.first_segment(item,"/")) {score+=2;push(reasons,"same top-level area");}
         push(candidates,McpSuggestedTest(item,score,reasons));
     }
-    let mut selected=list<McpSuggestedTest>();
-    for row in sorted_by(candidates,mcp_test_order) {if list_len(selected)==limit {break;} push(selected,row);}
+    let selected=sorted_by(candidates,mcp_test_order,limit);
     let message=text_join(["Recommended ",int_text(list_len(selected))," test files for ",int_text(list_len(changed))," changed path(s) in ",name,"; no tests were executed."],"");
     let limitations="Recommendations use local names and directory proximity; use cochange_analysis for additional historical evidence.";
     return mcp_success(message,json.value(McpTestReport(name,changed,base,head,selected,false,limitations))?);

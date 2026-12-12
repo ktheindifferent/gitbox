@@ -17,7 +17,7 @@ struct McpSanitized(text content,int count);
 
 fn mcp_relative_path(text name) -> result<unit> {
     if name=="" {return err("path must not be empty");}
-    for part in text_split(name,"/") {
+    for part in text.iter_split(name,"/") {
         if part=="" || part=="." {return err("path must use normalized repository-relative components");}
         if part==".." {return err("path must be repository-relative and cannot contain `..`");}
         if text.has_control(part) {return err("path cannot contain control characters");}
@@ -30,7 +30,7 @@ fn mcp_extension(text name) -> text {
     return "";
 }
 fn mcp_sensitive(text relative) -> bool {
-    for part in text_split(text.ascii_lower(relative),"/") {
+    for part in text.iter_split(text.ascii_lower(relative),"/") {
         if cli_one_of(part,[".env.example",".env.sample",".env.template"]) {continue;}
         if text.starts_with(part,".env.") || cli_one_of(part,[".env",".netrc",".npmrc","id_rsa","id_ed25519","credentials.json","secrets.json"]) {return true;}
         if cli_one_of(mcp_extension(part),["key","pem","p12","pfx","keystore"]) {return true;}
@@ -79,7 +79,7 @@ fn mcp_visible_files(McpWorkspace ws,McpRepository repo) -> result<list<text>> {
 }
 fn mcp_file_uri(text name,text relative) -> text {
     let mut segments=list<text>();
-    for part in text_split(relative,"/") {push(segments,url.segment(part));}
+    for part in text.iter_split(relative,"/") {push(segments,url.segment(part));}
     return text_join(["gitbox://repository/",url.segment(name),"/file/",text_join(segments,"/")],"");
 }
 fn mcp_file_mime(text relative) -> text {
@@ -132,7 +132,7 @@ fn mcp_sanitize(text input) -> McpSanitized {
     let mut lines=list<text>();
     let mut count=0;
     let mut private_key=false;
-    for raw in text_split(input,"\n") {
+    for raw in text.iter_split(input,"\n") {
         let line=option_unwrap_or(text.strip_suffix(raw,"\r"),raw);
         if text_contains(line,"-----BEGIN ") && text_contains(line,"PRIVATE KEY-----") {
             private_key=true;count+=1;push(lines,"[REDACTED PRIVATE KEY]");continue;

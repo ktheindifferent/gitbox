@@ -101,7 +101,7 @@ fn mcp_trace_dependency(McpWorkspace ws,json.Value args,McpRetrievalState state)
                 if list_len(trace)==limit {break;}
             }
         }
-        if list_len(trace)==limit || list_len(map_keys(next))==0 {break;}
+        if list_len(trace)==limit || map_len(next)==0 {break;}
         for key in map_keys(next) {put(visited,key,true);}
         frontier=next;level+=1;
     }

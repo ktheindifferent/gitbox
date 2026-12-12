@@ -91,7 +91,7 @@ fn mcp_syntax_facts(text repo,text path_name,text source) -> list<McpSyntaxFact>
                 depth-=1;
             }
             let raw=text.trim(syntax.text(node,512));
-            let signature=mcp_cache_safe(text.truncate_utf8(text.trim(text_split(text_split(raw,"{")[0],"\n")[0]),500));
+            let signature=mcp_cache_safe(text.truncate_utf8(text.trim(text.first_segment(text.first_segment(raw,"{"),"\n")),500));
             if node.kind=="impl_item" {
                 let name=option_unwrap_or(mcp_syntax_field(node,"type"),"unknown");
                 let target=mcp_syntax_field(node,"trait");

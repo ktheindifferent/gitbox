@@ -185,8 +185,7 @@ fn mcp_record_context(McpWorkspace ws,text id,option<text> session,text identity
     }
     next.citations=citations;
     push(entries,next);
-    let mut saved=list<McpContextEntry>();
-    for entry in sorted_by(entries,mcp_context_order) {if list_len(saved)==128 {break;} push(saved,entry);}
+    let saved=sorted_by(entries,mcp_context_order,128);
     let data=json.encode_record_pretty(McpContextStore(1,saved))?;
     if text.byte_len(data)>16777216 {return err("context-pack store would exceed 16 MiB");}
     fs.replace_text_with_mode(file,data,0o600)?;
@@ -221,7 +220,7 @@ fn mcp_rehydrate(McpWorkspace ws,text session) -> result<text> {
             if let ok(repo)=mcp_repo(ws,c.repository) {
                 if let ok(excerpt)=mcp_file_excerpt(repo,c.path,c.start_line,c.end_line,8192) {
                     let safe=if mcp_redaction_enabled(ws)? {mcp_sanitize(excerpt.content).content} else {excerpt.content};
-                    restored=text_join([restored,"\n",c.repository,"/",c.path,":",int_text(c.start_line),"-",int_text(c.end_line),"\n",safe,"\n"],"");
+                    text_append(restored,text_join(["\n",c.repository,"/",c.path,":",int_text(c.start_line),"-",int_text(c.end_line),"\n",safe,"\n"],""));
                 }
             }
             if text.byte_len(restored)>=20000 {break;}

@@ -243,7 +243,7 @@ fn mcp_file_scope(McpWorkspace ws,text file,text message) -> result<unit> {
 fn mcp_number_lines(text content) -> text {
     if content=="" {return "";}
     let mut lines=list<text>();
-    for line in text_split(content,"\n") {
+    for line in text.iter_split(content,"\n") {
         let mut number=int_text(list_len(lines)+1);
         while text.byte_len(number)<6 {number=text_join([" ",number],"");}
         push(lines,text_join([number," | ",option_unwrap_or(text.strip_suffix(line,"\r"),line)],""));
@@ -344,7 +344,7 @@ fn mcp_search_history(McpWorkspace ws,json.Value args) -> result<json.Value> {
     }
     let safe=mcp_git_sanitize(ws,body)?;
     let mut commits=list<McpHistoryEntry>();
-    for line in text_split(safe.content,"\n") {
+    for line in text.iter_split(safe.content,"\n") {
         if let ok(a)=text.split_once(line,"\t") {
             if let ok(b)=text.split_once(a[1],"\t") {
                 if let ok(c)=text.split_once(b[1],"\t") {push(commits,McpHistoryEntry(a[0],b[0],c[0],c[1]));}
@@ -379,7 +379,7 @@ fn mcp_repository_diff(McpWorkspace ws,McpRepository repo,text scope,option<text
             let mut lines=list<text>();
             let mut skipping=false;
             let mut omitted=selection.omitted;
-            for line in text_split(data.content,"\n") {
+            for line in text.iter_split(data.content,"\n") {
                 if text.starts_with(line,"diff --git ") {
                     skipping=mcp_diff_header_sensitive(line);
                     if skipping {omitted+=1;}

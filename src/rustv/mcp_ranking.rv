@@ -62,10 +62,10 @@ fn mcp_semantic_tokens(text source) -> list<text> {
 fn mcp_normalize_vector(map<int,f32> values) -> map<int,f32> {
     let mut norm=0.0;
     let mut output=map<int,f32>();
-    for bucket in map_keys(values) {let x=option_unwrap_or(map_get(values,bucket),0.0);norm+=x*x;}
+    for bucket, x in values {norm+=x*x;}
     norm=sqrt(norm);
     if norm<0.00000011920928955 {norm=0.00000011920928955;}
-    for bucket in map_keys(values) {put(output,bucket,option_unwrap_or(map_get(values,bucket),0.0)/norm);}
+    for bucket, x in values {put(output,bucket,x/norm);}
     return output;
 }
 fn mcp_features(text source) -> map<int,f32> {
@@ -86,10 +86,9 @@ fn mcp_features(text source) -> map<int,f32> {
 }
 fn mcp_make_chunk(text repo,text path_name,list<text> lines,int start,int end,McpBoundary boundary,list<text> risk) -> option<McpIndexChunk> {
     let mut excerpt=list<text>();
-    let mut line=start;
-    while line<end {
-        push(excerpt,option_unwrap_or(text.strip_suffix(lines[line],"\r"),lines[line]));
-        line+=1;
+    for line in start..end {
+        let raw=lines[line];
+        push(excerpt,option_unwrap_or(text.strip_suffix(raw,"\r"),raw));
     }
     let safe=mcp_cache_safe(text.truncate_utf8(text_join(excerpt,"\n"),65536));
     let mut freq=map<text,int>();
@@ -106,7 +105,7 @@ fn mcp_make_chunk(text repo,text path_name,list<text> lines,int start,int end,Mc
         let n=option_unwrap_or(map_get(freq,term),0)+4;
         put(freq,term,if n<65535 {n} else {65535});
     }
-    if list_len(map_keys(freq))==0 {return none();}
+    if map_len(freq)==0 {return none();}
     let features=mcp_features(text_join([repo," ",path_name,"\n",safe],""));
     return some(McpIndexChunk(start+1,end,if count==0 {1} else {count},freq,features,boundary.kind,boundary.symbol,risk));
 }
@@ -114,7 +113,7 @@ fn mcp_rank_symbol_name(McpIndexSymbol symbol) -> text {return symbol.name;}
 fn mcp_chunk_boundaries(list<McpIndexSymbol> symbols,list<text> lines) -> map<int,McpBoundary> {
     let mut bounds=map<int,McpBoundary>();
     for symbol in sorted_by(symbols,mcp_rank_symbol_name) {
-        if let none()=map_get(bounds,symbol.line-1) {put(bounds,symbol.line-1,McpBoundary(symbol.kind,some(symbol.name)));}
+        if !map_contains(bounds,symbol.line-1) {put(bounds,symbol.line-1,McpBoundary(symbol.kind,some(symbol.name)));}
     }
     let mut i=0;
     for line in lines {
@@ -122,7 +121,7 @@ fn mcp_chunk_boundaries(list<McpIndexSymbol> symbols,list<text> lines) -> map<in
         if text.starts_with(heading,"#") && !text.starts_with(heading,"#!") && !text.starts_with(heading,"#[") {
             while let some(rest)=text.strip_prefix(heading,"#") {heading=rest;}
             heading=text.trim(heading);
-            if heading!="" {if let none()=map_get(bounds,i) {put(bounds,i,McpBoundary("section",some(text.truncate_utf8(heading,120))));}}
+            if heading!="" {if !map_contains(bounds,i) {put(bounds,i,McpBoundary("section",some(text.truncate_utf8(heading,120))));}}
         }
         i+=1;
     }
@@ -147,45 +146,42 @@ fn mcp_count_order(McpTermCount row) -> int {return 18446744073709551615-row.cou
 fn mcp_expansion_order(McpExpansion pair) -> int {return 18446744073709551615-math.bits(pair.confidence);}
 fn mcp_vocabulary(McpCorpus corpus) -> map<text,bool> {
     let mut counts=list<McpTermCount>();
-    for term in map_keys(corpus.frequencies) {
-        let count=option_unwrap_or(map_get(corpus.frequencies,term),0);
+    for term, count in corpus.frequencies {
         let size=text.byte_len(term);
         if size>=3 && size<=96 && count>=2 && (corpus.documents<20 || count<corpus.documents/2) {push(counts,McpTermCount(term,count));}
     }
     let mut selected=map<text,bool>();
-    let mut accepted=0;
-    for row in sorted_by(counts,mcp_count_order) {
-        if accepted==20000 {break;}
-        put(selected,row.term,true);accepted+=1;
+    for row in sorted_by(counts,mcp_count_order,20000) {
+        put(selected,row.term,true);
     }
     return selected;
 }
 fn mcp_expansions(list<McpIndexedFile> files,McpCorpus corpus,list<text> query) -> list<McpExpansion> {
     let vocabulary=mcp_vocabulary(corpus);
     let mut sought=map<text,bool>();
-    for token in query {if let some(entry)=map_get(vocabulary,token) {put(sought,token,true);}}
-    if list_len(map_keys(sought))==0 {return list<McpExpansion>();}
+    for token in query {if map_contains(vocabulary,token) {put(sought,token,true);}}
+    if map_len(sought)==0 {return list<McpExpansion>();}
     // A query uses only its own rows of the corpus co-occurrence matrix.
     // Populate those rows in the same document and descending term-frequency order.
     let mut co=map<text,map<text,int>>();
     for file in files {
         for chunk in file.chunks {
             let mut relevant=false;
-            for token in query {if let some(tf)=map_get(chunk.frequencies,token) {relevant=true;break;}}
+            for token in query {if map_contains(chunk.frequencies,token) {relevant=true;break;}}
             if !relevant {continue;}
             let mut terms=list<McpTermCount>();
-            for term in map_keys(chunk.frequencies) {
-                if let some(included)=map_get(vocabulary,term) {push(terms,McpTermCount(term,option_unwrap_or(map_get(chunk.frequencies,term),0)));}
+            for term, count in chunk.frequencies {
+                if map_contains(vocabulary,term) {push(terms,McpTermCount(term,count));}
             }
             let mut top=list<text>();
-            for entry in sorted_by(terms,mcp_count_order) {if list_len(top)==10 {break;} push(top,entry.term);}
+            for entry in sorted_by(terms,mcp_count_order,10) { push(top,entry.term);}
             for source in top {
-                if let none()=map_get(sought,source) {continue;}
+                if !map_contains(sought,source) {continue;}
                 let mut counts=option_unwrap_or(map_take(co,source),map<text,int>());
                 for target in top {
                     if target==source {continue;}
                     let count=option_unwrap_or(map_get(counts,target),0);
-                    if count>0 || list_len(map_keys(counts))<48 {put(counts,target,count+1);}
+                    if count>0 || map_len(counts)<48 {put(counts,target,count+1);}
                 }
                 put(co,source,counts);
             }
@@ -203,28 +199,24 @@ fn mcp_expansions(list<McpIndexedFile> files,McpCorpus corpus,list<text> query) 
             let confidence=math.narrow(math.real(n)/math.sqrt64(source_df*target_df));
             push(neighbors,McpExpansion(neighbor,confidence));
         }
-        let ordered=sorted_by(neighbors,mcp_expansion_order);
+        let ordered=sorted_by(neighbors,mcp_expansion_order,12);
         if list_len(ordered)==0 {continue;}
         let maximum=ordered[0].confidence;
-        let mut i=0;
         for neighbor in ordered {
-            if i==12 {break;} i+=1;
             let value=neighbor.confidence/maximum;
             if value>option_unwrap_or(map_get(merged,neighbor.term),0.0) {put(merged,neighbor.term,value);}
         }
     }
     let mut candidates=list<McpExpansion>();
-    for term in map_keys(merged) {push(candidates,McpExpansion(term,option_unwrap_or(map_get(merged,term),0.0)));}
-    let mut selected=list<McpExpansion>();
-    for candidate in sorted_by(candidates,mcp_expansion_order) {if list_len(selected)==12 {break;} push(selected,candidate);}
-    return selected;
+    for term, confidence in merged {push(candidates,McpExpansion(term,confidence));}
+    return sorted_by(candidates,mcp_expansion_order,12);
 }
 fn mcp_query_features(text query,list<McpExpansion> neighbors) -> map<int,f32> {
     let mut features=mcp_features(query);
     for pair in neighbors {
         let related=mcp_features(pair.term);
-        for dim in map_keys(related) {
-            let add=option_unwrap_or(map_get(related,dim),0.0)*pair.confidence*0.65;
+        for dim, weight in related {
+            let add=weight*pair.confidence*0.65;
             put(features,dim,option_unwrap_or(map_get(features,dim),0.0)+add);
         }
     }
@@ -232,8 +224,8 @@ fn mcp_query_features(text query,list<McpExpansion> neighbors) -> map<int,f32> {
 }
 fn mcp_sparse_dot(map<int,f32> query,map<int,f32> document) -> f64 {
     let mut value=0.0;
-    for dim in map_keys(query) {
-        if let some(weight)=map_get(document,dim) {value+=weight*option_unwrap_or(map_get(query,dim),0.0);}
+    for dim, query_weight in query {
+        if let some(weight)=map_get(document,dim) {value+=weight*query_weight;}
     }
     return math.widen(value);
 }

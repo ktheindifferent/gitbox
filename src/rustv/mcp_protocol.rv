@@ -96,11 +96,11 @@ fn mcp_resources(McpWorkspace ws,json.Value params) -> result<json.Value> {
     }
     let cursor=option_unwrap_or(mcp_field(params,"cursor"),"0");
     let start=option_ok_or(text.parse_u64(cursor),"resources/list cursor is invalid")?;
-    if start>list_len(items) {return err("resources/list cursor is beyond the available resources");}
-    let mut page=list<json.Value>();
-    let mut index=start;
-    while index<list_len(items) && list_len(page)<200 {push(page,items[index]);index+=1;}
-    if index<list_len(items) {return json.value(McpResourcesPage(page,int_text(index)));}
+    let count=list_len(items);
+    if start>count {return err("resources/list cursor is beyond the available resources");}
+    let end=if count-start>200 {start+200} else {count};
+    let page=items[start..end];
+    if end<count {return json.value(McpResourcesPage(page,int_text(end)));}
     return json.value(McpResources(page));
 }
 fn mcp_decode_uri_part(text value) -> result<text> {

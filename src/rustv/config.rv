@@ -55,25 +55,21 @@ fn strip_config_comment(text input) -> text {
     if !text_contains(input,"#") {return input;}
     let mut quote="";
     let mut escaped=false;
-    let mut prefix=list<text>();
-    for ch in text_split(input,"") {
+    for offset, ch in input {
         if escaped {escaped=false;}
         else if ch=="\\" && quote!="'" {escaped=true;}
         else if quote!="" {if ch==quote {quote="";}}
         else if ch=="'" || ch=="\"" {quote=ch;}
-        else if ch=="#" {break;}
-        push(prefix,ch);
+        else if ch=="#" {return input[..offset];}
     }
-    return text_join(prefix,"");
+    return input;
 }
 fn configured_sources(path file, bool output_json) -> result<list<Forge>> {
     let data = encoding.text(fs.read_bounded(file,8388608)?)?;
     let mut sources = list<Forge>();
     let mut names = map<text,bool>();
     let mut current = default_forge("","",true,output_json);
-    let mut line_number = 0;
-    for raw in text_split(data,"\n") {
-        line_number=line_number+1;
+    for index, raw in text.iter_split(data,"\n") {
         let line=text.trim(strip_config_comment(raw));
         if line=="" {continue;}
         if text.starts_with(line,"[") && text.ends_with(line,"]") {
@@ -115,7 +111,7 @@ fn configured_sources(path file, bool output_json) -> result<list<Forge>> {
         else if key=="parquet_shard" {current.shard=setting_bool(value)?;}
         else if key=="compress" {current.compress=setting_bool(value)?;}
         else if key=="extract_documents" {current.documents=setting_bool(value)?;}
-        else {return err(text_join(["unsupported config key",key,"on line",int_text(line_number)]," "));}
+        else {return err(text_join(["unsupported config key",key,"on line",int_text(index+1)]," "));}
     }
     if current.source_name!="" {push(sources,validate_source(current)?);}
     if list_len(sources)==0 {return err("configuration has no source sections");}

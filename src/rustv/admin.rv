@@ -18,8 +18,7 @@ fn service_command(list<path> args) -> result<int> {
     if action=="install" {
         if count<3 {return err("service install requires a target directory");}
         let mut job=[path("sync"),args[2]];
-        let mut i=3;
-        while i<count {push(job,args[i]);i=i+1;}
+        list_extend(job,args[3..]);
         push(job,path("--json"));
         let plan=sync_plan(job)?;
         if plan.scope!="account" {return err("service install requires account syntax");}
