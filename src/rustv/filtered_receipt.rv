@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std encoding;
+use std fs;
+use std json;
+use std text;
+
+// Field order is part of the v1 digest. Decode the outcome according to its
+// scanner marker, then encode it as the corresponding ordered record.
+json struct ReceiptPrefix(text schema_version, text source, text provider, text source_name,
+    text repo_path, text commit_id, text research_profile, int retained_bytes);
+json struct ReceiptWire(text schema_version, text source, text provider, text source_name,
+    text repo_path, text commit_id, text research_profile, int retained_bytes, json.Value outcome,
+    text scanner_version, text retained_bytes_version, text canonical_sha1);
+json struct ReceiptThreshold(text kind, int minimum_bytes);
+json struct ReceiptFinding(text path, list<text> rule_ids);
+json struct ReceiptDangerous(text kind, list<ReceiptFinding> findings);
+
+fn receipt_unsafe_text(text value) -> bool {
+    // In addition to controls, v1 excludes these Unicode formatting characters.
+    return text.has_control(value) || text.contains_any(value, [
+        0x00ad, 0x034f, 0x061c, 0x180e, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f,
+        0x202a, 0x202b, 0x202c, 0x202d, 0x202e,
+        0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0x2065, 0x2066, 0x2067,
+        0x2068, 0x2069, 0x206a, 0x206b, 0x206c, 0x206d, 0x206e, 0x206f, 0xfeff
+    ]);
+}
+
+fn receipt_relative(text value, bool repository) -> bool {
+    if text.byte_len(value)>1024 || text_contains(value, "\\") || receipt_unsafe_text(value) {return false;}
+    let parts = text_split(value, "/");
+    if repository && (list_len(parts)<2 || text.ascii_lower(parts[0])==".gitbox") {return false;}
+    for part in parts {
+        if part=="" || part=="." || part==".." {return false;}
+    }
+    return true;
+}
+
+fn receipt_hex(text value, int width) -> bool {
+    return text.byte_len(value)==width && text.ascii_hex(value) && text.ascii_lower(value)==value;
+}
+
+fn receipt_bounded_text(text value, int limit) -> bool {
+    return value!="" && text.byte_len(value)<=limit && text.trim(value)==value && !receipt_unsafe_text(value);
+}
+
+fn validate_receipt_identity(ReceiptPrefix row) -> result<unit> {
+    if row.schema_version!="gitbox.filtered-parquet-receipt.v1" {
+        return err("unsupported filtered receipt schema version");
+    }
+    if !receipt_bounded_text(row.source, 4096) {return err("invalid filtered receipt source");}
+    if row.provider!="github" && row.provider!="gitea" && row.provider!="gitlab" {
+        return err("invalid filtered receipt provider");
+    }
+    if !text.portable_name(row.source_name) || text.char_count(row.source_name)>128 ||
+        text.ascii_lower(row.source_name)==".gitbox" {
+        return err("invalid filtered receipt source name");
+    }
+    if !receipt_relative(row.repo_path, true) || !receipt_hex(row.commit_id, 40) {
+        return err("invalid filtered receipt repository identity");
+    }
+    if !receipt_bounded_text(row.research_profile, 2048) {
+        return err("invalid filtered receipt research profile");
+    }
+    let parts = option_ok_or(text.rsplit_once(row.research_profile, "-research-v1-"),
+        "missing research profile digest")?;
+    if parts.first=="" || !receipt_hex(parts.second, 12) {return err("invalid filtered receipt research digest");}
+    return ok(());
+}
+
+fn receipt_rule(text rule) -> bool {
+    for known in ["agent.concealment_or_persistence", "agent.destructive_command", "agent.outbound_disclosure",
+        "agent.safety_bypass", "agent.secret_access", "prompt.hierarchy_override", "prompt.instruction_exfiltration"] {
+        if known==rule {return true;}
+    }
+    return false;
+}
+
+fn receipt_outcome(ReceiptWire row) -> result<text> {
+    if row.scanner_version=="not-applicable" {
+        let threshold: ReceiptThreshold = json.from_value(row.outcome)?;
+        if threshold.kind!="too_small" || threshold.minimum_bytes<=row.retained_bytes {
+            return err("invalid filtered receipt size threshold");
+        }
+        return json.encode_record(threshold);
+    }
+    if row.scanner_version!="gitbox-dangerous-prompts-v1" {
+        return err("incompatible filtered receipt ruleset marker");
+    }
+    let report: ReceiptDangerous = json.from_value(row.outcome)?;
+    if report.kind!="dangerous" || list_len(report.findings)==0 || list_len(report.findings)>16 {
+        return err("invalid filtered receipt finding count");
+    }
+    let mut previous_path = "";
+    for finding in report.findings {
+        if finding.path<=previous_path || text.char_count(finding.path)>241 || !receipt_relative(finding.path, false) {
+            return err("invalid filtered receipt finding path or order");
+        }
+        previous_path = finding.path;
+        if list_len(finding.rule_ids)==0 || list_len(finding.rule_ids)>32 {
+            return err("invalid filtered receipt rule count");
+        }
+        let mut previous_rule = "";
+        for rule in finding.rule_ids {
+            if rule<=previous_rule || !receipt_rule(rule) {return err("invalid filtered receipt rule or order");}
+            previous_rule = rule;
+        }
+    }
+    return json.encode_record(report);
+}
+
+struct ReceiptEncoding(text digest, text content);
+
+fn encode_filtered_snapshot(ReceiptWire row) -> result<ReceiptEncoding> {
+    if row.retained_bytes_version!="gitbox-retained-utf8-bytes-v1" {
+        return err("obsolete filtered receipt retained-byte semantics");
+    }
+    let id = ReceiptPrefix(row.schema_version, row.source, row.provider, row.source_name,
+        row.repo_path, row.commit_id, row.research_profile, row.retained_bytes);
+    let valid = validate_receipt_identity(id)?;
+    let prefix = json.encode_record(id)?;
+    // Append to the object before its closing brace. The digest covers the
+    // closed object without canonical_sha1 or the terminating newline.
+    let fields = text_join([prefix[..text.byte_len(prefix)-1],
+        ",\"outcome\":", receipt_outcome(row)?,
+        ",\"scanner_version\":", json.encode_record(row.scanner_version)?,
+        ",\"retained_bytes_version\":", json.encode_record(row.retained_bytes_version)?], "");
+    let digest = encoding.sha1(encoding.bytes(text_join([fields, "}"], "")));
+    let content = text_join([fields, ",\"canonical_sha1\":\"", digest, "\"}\n"], "");
+    return ok(ReceiptEncoding(digest, content));
+}
+
+fn read_filtered_snapshot(path file, fs.FileStamp stamp) -> result<ReceiptWire> {
+    let content = encoding.text(fs.read_stamped(file, stamp, 1048576)?)?;
+    let row: ReceiptWire = json.decode(content)?;
+    let canonical = encode_filtered_snapshot(row)?;
+    if canonical.digest!=row.canonical_sha1 {return err("filtered receipt canonical SHA-1 does not match its contents");}
+    if canonical.content!=content {return err("filtered receipt is not in canonical v1 form");}
+    return ok(row);
+}
+
+fn check_receipt_owner(ReceiptWire row, text source, text provider, text account, text repo) -> result<unit> {
+    if row.source!=source || row.provider!=text.ascii_lower(provider) || row.source_name!=account || row.repo_path!=repo {
+        return err("filtered receipt belongs to a different repository");
+    }
+    return ok(());
+}
+
+fn check_receipt_identity(ReceiptWire row, text source, text provider, text account, text repo,
+    text commit, text profile) -> result<bool> {
+    let owner = check_receipt_owner(row, source, provider, account, repo)?;
+    if row.commit_id!=text.ascii_lower(commit) || row.research_profile!=profile {
+        return err("filtered receipt does not match the expected snapshot identity");
+    }
+    return ok(true);
+}
+
+fn verified_filtered_snapshot(path file, text source, text provider, text account, text repo,
+    text commit, text profile) -> result<bool> {
+    if !fs.entry_exists(file)? {return ok(false);}
+    let row = read_filtered_snapshot(file, fs.file_stamp(file)?)?;
+    return check_receipt_identity(row, source, provider, account, repo, commit, profile);
+}
+
+// The public API preserves scan order, including repeated paths. The durable
+// receipt and the sync event both use the sorted, coalesced observations.
+json struct ReceiptFindings(list<ReceiptFinding> findings);
+json struct ReceiptSize(int retained_bytes, int minimum_bytes);
+json struct ReceiptPublicReason(text effective_profile, json.Value reason);
+struct FilteredSnapshot(text content, ReceiptPublicReason filter, text description, text message);
+
+fn normalize_findings(list<ReceiptFinding> findings) -> list<ReceiptFinding> {
+    let mut by_path = map<text,map<text,bool>>();
+    for finding in findings {
+        let mut rules = option_unwrap_or(map_take(by_path, finding.path), map<text,bool>());
+        for rule in finding.rule_ids {put(rules, rule, true);}
+        put(by_path, finding.path, rules);
+    }
+    let mut normalized = list<ReceiptFinding>();
+    for name, rules in by_path {
+        push(normalized, ReceiptFinding(name, map_keys(rules)));
+    }
+    return normalized;
+}
+
+fn describe_findings(list<ReceiptFinding> findings) -> text {
+    let mut descriptions = list<text>();
+    for finding in findings {
+        let mut quoted = list<text>();
+        for rule in finding.rule_ids {push(quoted, text.debug_literal(rule));}
+        push(descriptions, text_join(["DangerousFinding { path: ", text.debug_literal(finding.path),
+            ", rule_ids: [", text_join(quoted, ", "), "] }"], ""));
+    }
+    return text_join(["Dangerous { findings: [", text_join(descriptions, ", "), "] }"], "");
+}
+
+fn filtered_message(ReceiptWire row) -> result<text> {
+    if row.scanner_version=="not-applicable" {
+        let threshold: ReceiptThreshold = json.from_value(row.outcome)?;
+        return ok(text_join([int_text(row.retained_bytes), " retained UTF-8 bytes is below minimum ",
+            int_text(threshold.minimum_bytes), "; commit ", row.commit_id], ""));
+    }
+    let report: ReceiptDangerous = json.from_value(row.outcome)?;
+    let mut messages = list<text>();
+    for finding in report.findings {
+        push(messages, text_join([finding.path, " [", text_join(finding.rule_ids, ","), "]"], ""));
+    }
+    return ok(text_join([int_text(row.retained_bytes), " retained UTF-8 bytes; excluded by dangerous-content rules: ",
+        text_join(messages, "; "), "; commit ", row.commit_id], ""));
+}
+
+fn make_filtered_snapshot(ReceiptPrefix id, list<ReceiptFinding> findings, int minimum) -> result<option<FilteredSnapshot>> {
+    let retained = id.retained_bytes;
+    let mut reason = json.parse("{}")?;
+    let mut description = "";
+    let mut scanner = "not-applicable";
+    let mut outcome = json.parse("null")?;
+    if list_len(findings)>0 {
+        let normalized = normalize_findings(findings);
+        scanner = "gitbox-dangerous-prompts-v1";
+        outcome = json.value(ReceiptDangerous("dangerous", normalized))?;
+        reason = json.with_field(reason, "Dangerous", json.value(ReceiptFindings(findings))?)?;
+        description = describe_findings(findings);
+    } else if retained<minimum {
+        outcome = json.value(ReceiptThreshold("too_small", minimum))?;
+        reason = json.with_field(reason, "TooSmall", json.value(ReceiptSize(retained, minimum))?)?;
+        description = text_join(["TooSmall { retained_bytes: ", int_text(retained),
+            ", minimum_bytes: ", int_text(minimum), " }"], "");
+    } else {
+        let valid = validate_receipt_identity(id)?;
+        return ok(none());
+    }
+    let row = ReceiptWire(id.schema_version, id.source, id.provider, id.source_name, id.repo_path,
+        id.commit_id, id.research_profile, retained, outcome, scanner, "gitbox-retained-utf8-bytes-v1", "");
+    let canonical = encode_filtered_snapshot(row)?;
+    let filter = ReceiptPublicReason(id.research_profile, reason);
+    return ok(some(FilteredSnapshot(canonical.content, filter, description, filtered_message(row)?)));
+}
+
+struct StoredReceipt(path file, fs.FileStamp stamp, ReceiptWire row);
+
+fn existing_receipt(path file, text source, text provider, text account, text repo) -> result<option<StoredReceipt>> {
+    if !fs.entry_exists(file)? {return ok(none());}
+    let stamp = fs.file_stamp(file)?;
+    let row = read_filtered_snapshot(file, stamp)?;
+    let owner = check_receipt_owner(row, source, provider, account, repo)?;
+    return ok(some(StoredReceipt(file, stamp, row)));
+}
+
+fn clear_filtered_snapshot(path file, text source, text provider, text account, text repo) -> result<unit> {
+    if let some(prior) = existing_receipt(file, source, provider, account, repo)? {
+        return fs.remove_stamped(file, prior.stamp);
+    }
+    return ok(());
+}

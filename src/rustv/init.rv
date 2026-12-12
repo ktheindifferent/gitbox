@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std io;
+use std text;
+use std fs;
+
+fn prompt_setting(text label,text fallback) -> result<text> {
+    let prompt=if fallback=="" {text_join([label,": "],"")} else {text_join([label," [",fallback,"]: "],"")};
+    match io.prompt_line(prompt)? {
+        some(line) {let value=text.trim(line);return ok(if value=="" {fallback} else {value});}
+        none() {return ok(fallback);}
+    }
+}
+fn prompt_flag(text label) -> result<bool> {
+    while true {
+        let answer=text.ascii_lower(prompt_setting(text_join([label," (y/N)"],""),"")?);
+        if answer=="" || answer=="n" || answer=="no" {return ok(false);}
+        if answer=="y" || answer=="yes" {return ok(true);}
+        io.write_line("answer yes or no")?;
+    }
+    return ok(false);
+}
+fn config_flag(text key,bool value) -> text {return text_join([key,if value {"true"} else {"false"}]," = ");}
+fn render_source(Forge source) -> text {
+    let mut lines=["# gitbox config","# Tokens stay in environment variables, not in this file.","",
+        text_join(["[source ",source.source_name,"]"],""),text_join(["provider",source.provider]," = "),
+        text_join(["api_url",source.base]," = "),text_join(["token_env",source.token_env]," = ")];
+    if source.token_command!="" {push(lines,text_join(["token_command",source.token_command]," = "));}
+    for line in [config_flag("https",source.https),config_flag("include_archived",source.archived),
+            config_flag("lfs",source.lfs),config_flag("archive",source.archive),config_flag("parquet",source.parquet),
+            config_flag("parquet_shard",source.shard),config_flag("compress",source.compress),config_flag("extract_documents",source.documents),
+            config_flag("extract_binaries",source.binaries),config_flag("delete_after_export",source.cleanup),
+            "# fork = false","# min_stars = 10","# min_contributors = 2","# language = rust","# license = MIT",
+            "filter_dangerous_repos = false","skip_bytes_less_than = 0",""] {push(lines,line);}
+    return text_join(lines,"\n");
+}
+fn interactive_init(list<path> arguments) -> result<int> {
+    let mut file=path("");
+    if list_len(arguments)==1 {file=config_path()?;}
+    else if list_len(arguments)==3 && path_text(arguments[1])?=="--config" {file=arguments[2];}
+    else {return err("init accepts only --config FILE");}
+    let exists=fs.exists(file)?;
+    if exists && !prompt_flag(text_join(["Overwrite existing config ",fs.display(file),"?"],""))? {
+        io.write_line(fs.display(file))?;io.write_line("left existing config unchanged")?;return ok(0);
+    }
+    io.write_line("gitbox init")?;
+    io.write_line("Tokens are not stored. Use environment variable names like GITHUB_TOKEN.")?;
+    let name=prompt_setting("Source name","github")?;
+    if !text.portable_name(name) || text.ascii_lower(name)==".gitbox" {return err("invalid configuration source name");}
+    let mut source=default_forge("",name,true,false);
+    let mut command="";
+    while true {
+        source.provider=prompt_setting("Provider (github, gitlab, gitea)","github")?;
+        if let some(provider)=parse_provider_name(source.provider) {
+            command=default_token_command(provider);
+            break;
+        }
+        io.write_line("provider must be github, gitlab, or gitea")?;
+    }
+    let api=if source.provider=="github" {"https://api.github.com"} else {if source.provider=="gitlab" {"https://gitlab.com/api/v4"} else {""}};
+    while true {
+        if api=="" {
+            match io.prompt_line("API URL: ")? {
+                some(s) {source.base=text.trim_end_slashes(text.trim(s));}
+                none() {return err("Gitea requires an API URL");}
+            }
+        } else {source.base=text.trim_end_slashes(prompt_setting("API URL",api)?);}
+        if source.base!="" {break;}
+        io.write_line("gitea requires an API URL")?;
+    }
+    source=finish_forge(source)?;
+    if prompt_flag("Use a local token command instead of an environment variable?")? {
+        source.token_command=prompt_setting("Token command",command)?;
+    } else {source.token_env=prompt_setting("Token environment variable",source.token_env)?;}
+    source.https=prompt_flag("Use HTTPS clone URLs instead of SSH?")?;
+    source.archived=prompt_flag("Include archived repositories?")?;
+    source.lfs=prompt_flag("Pull Git LFS files after clone/update?")?;
+    source.archive=prompt_flag("Create a .tar.zst source archive for each repository?")?;
+    source.parquet=prompt_flag("Create a Parquet training record for each repository?")?;
+    if source.parquet {
+        source.shard=prompt_flag("Combine Parquet records into approximately 512 MiB shards?")?;
+        source.documents=prompt_flag("Extract text from supported documents for Parquet records?")?;
+        source.binaries=prompt_flag("Summarize high-value binary files for Parquet records?")?;
+    }
+    if source.archive || source.parquet {
+        source.compress=prompt_flag("Use lossy code-only filtering for exports?")?;
+        if source.lfs {io.write_line("delete-after-export is unavailable with LFS because committed exports contain LFS pointers")?;}
+        else {source.cleanup=prompt_flag("Delete each local checkout after all requested exports are verified?")?;}
+    }
+    match fs.parent(file) {some(dir) {let made=fs.create_dirs(dir)?;} none() {}}
+    if exists {let written=fs.replace_text(file,render_source(source))?;}
+    else {if !fs.create_text(file,render_source(source))? {return err("config appeared during setup");}}
+    io.write_line(fs.display(file))?;io.write_line("created config")?;
+    return ok(0);
+}

@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std desktop;
+use std encoding;
+use std fs;
+use std env;
+use std io;
+use std json;
+use std process;
+use std task;
+use std text;
+
+json struct GuiTray(text service,text id,text description,text icon);
+json struct GuiSheet(text open,text title,list<list<text>> actions);
+json struct GuiForm(text title,list<list<text>> fields,list<list<text>> checks,list<list<text>> actions,list<text> columns,text summary,GuiTray tray,GuiSheet sheet);
+fn gui_layout() -> result<text> {
+    let mut icon="";
+    let asset=fs.join(sdk_path(),"ports/gitbox/gui/icons/hicolor/48x48/apps/gitbox.png");
+    if let ok(data)=fs.read_bounded(asset,65536) {icon=encoding.base64(data);}
+    let tray=GuiTray("dev.gitbox.Gitbox","gitbox","Repository sync is running in the background",icon);
+    let vault=GuiSheet("vault","Gitbox Credentials",[["import","Import Detected"],["vault","Refresh"]]);
+    let fields=[["folder","Folder",desktop_home(),"directory"],["backup","Backup remote template",""]];
+    let checks=[["dry","Dry run"],["lfs","LFS"],["prune","Prune report"],["service","Install background sync service","install","remove"]];
+    let actions=[["doctor","Check"],["list","Refresh"],["sync","Sync Now"],["vault","Vault"],["clear","Clear"]];
+    return json.encode_record(GuiForm("Gitbox",fields,checks,actions,["Repository","Status","Path or message"],"No sync has run yet",tray,vault));
+}
+fn gui_vault(desktop.Session view,path cli) -> result<int> {
+    let cmd=process.start_program(cli,[path("credential"),path("list")])?;
+    let mut lines:list<text> =[];
+    let mut group="";
+    while true {
+        let line=process.next_line(cmd)?;
+        if let some(name)=line {
+            if name!="" {
+                let mut prefix=name;
+                let mut suffix=name;
+                if let ok(pair)=text.split_once(name,".") {prefix=pair[0];suffix=pair[1];}
+                if prefix!=group {
+                    if list_len(lines)>0 {push(lines,"");}
+                    push(lines,prefix);group=prefix;
+                }
+                push(lines,text_join(["  ",suffix],""));
+            }
+        } else {break;}
+    }
+    let status=process.finish(cmd)?;
+    let mut contents=text_join(lines,"\n");
+    if status!=0 {contents="Could not list credentials";}
+    else if contents=="" {contents="No credentials stored";}
+    let shown=desktop.update(view,"sheet_text",contents,"")?;
+    return ok(status);
+}
+fn gui_run_job(desktop.Session view,path cli,DesktopAction event) -> result<int> {
+    if event.action=="directory" {return desktop_directory(view,event);}
+    if event.action=="vault" {return gui_vault(view,cli);}
+    let flags=desktop_args(event)?;
+    let mut label=text_join(["$ gitbox",path_text(flags[0])?]," ");
+    if event.action=="sync" {label="$ gitbox sync <folder> --json";}
+    if event.action=="install" {label="$ gitbox service install <folder>";}
+    if event.action=="remove" {label="$ gitbox service remove";}
+    if event.action=="list" {label="$ gitbox list --json";}
+    if event.action=="import" {label="$ gitbox credential import";}
+    let started=desktop.update(view,"line",label,"")?;
+    let cmd=process.start_program(cli,flags)?;
+    while true {
+        let line=process.next_line(cmd)?;
+        if let some(value)=line {
+            if event.action!="import" {let rendered=desktop_output(view,value)?;}
+        } else {break;}
+    }
+    let code=process.finish(cmd)?;
+    if event.action=="import" {let refreshed=gui_vault(view,cli)?;}
+    return ok(code);
+}
+fn gui_job(desktop.Session view,path cli,DesktopAction event) {
+    let mut status="[done]";
+    match gui_run_job(view,cli,event) {
+        ok(code) {if code!=0 {status=text_join(["Command exited with status",int_text(code)]," ");}}
+        err(reason) {status=reason;}
+    }
+    match desktop.update(view,"job_done",status,"") {ok(value) {} err(reason) {}}
+}
+fn gui_events(desktop.Session view,path cli) -> result<int> {
+    while true {
+        match desktop.next(view)? {
+            some(raw) {let event=json.decode(raw)?;spawn gui_job(view,cli,event);}
+            none() {return ok(0);}
+        }
+    }
+    return ok(0);
+}
+fn gui_accept(io.LocalListener listener,desktop.Session view,task.Signals signals,path endpoint) -> result<int> {
+    while !task.marked(signals,"closed") {
+        if let some(peer)=io.local_accept(listener,150)? {
+            io.local_timeout(peer,500);
+            if let ok(line)=io.local_read_line(peer,128) {
+                if let some(method)=line {
+                    if method=="activate" {
+                        let sent=desktop.update(view,"activate","","");
+                        let reply=io.local_write_line(peer,fs.display(endpoint));
+                    } else if method=="quit" {
+                        let sent=desktop.update(view,"quit","","");
+                        let reply=io.local_write_line(peer,"ok");
+                    }
+                }
+            }
+        }
+    }
+    return ok(0);
+}
+fn gui_base() -> result<path> {
+    if let some(base)=env.path("XDG_RUNTIME_DIR") {return ok(fs.join(base,"gitbox-desktop"));}
+    if let some(base)=env.path("XDG_CACHE_HOME") {return ok(fs.join(base,"gitbox/desktop"));}
+    if let some(home)=env.path("HOME") {return ok(fs.join(home,".cache/gitbox/desktop"));}
+    return err("set XDG_RUNTIME_DIR or HOME for the desktop session");
+}
+fn gui_command(list<path> argv) -> result<int> {
+    let count=list_len(argv);
+    if count==1 && (path_text(argv[0])?=="--help" || path_text(argv[0])?=="-h") {
+        io.write_line("Usage: gitbox-gtk [--session DIR | --snapshot PNG | --framebuffer DEVICE [--keyboard DEVICE] [--pointer DEVICE] | --quit]")?;
+        return ok(0);
+    }
+    let layout=gui_layout()?;
+    if count==2 && path_text(argv[0])?=="--snapshot" {let saved=desktop.snapshot(sdk_path(),layout,argv[1])?;return ok(0);}
+    let base=gui_base()?;
+    let socket=fs.join(base,"application.sock");
+    let mut directory=fs.join(base,"display");
+    let mut framebuffer="";
+    let mut keyboard="";
+    let mut pointer="";
+    let mut explicit_session=false;
+    let mut i=0;
+    let stopping=count==1 && path_text(argv[0])?=="--quit";
+    while i<count && !stopping {
+        let flag=path_text(argv[i])?;i=i+1;
+        if i==count {return err("display option requires a path");}
+        let value=argv[i];i=i+1;
+        if flag=="--session" {directory=value;explicit_session=true;}
+        else if flag=="--framebuffer" {framebuffer=path_text(value)?;}
+        else if flag=="--keyboard" {keyboard=path_text(value)?;}
+        else if flag=="--pointer" {pointer=path_text(value)?;}
+        else {return err(text_join(["unknown desktop option",flag]," "));}
+    }
+    if (explicit_session && framebuffer!="") || (framebuffer=="" && (keyboard!="" || pointer!="")) {return err("select one display mode");}
+    if stopping {
+        if let some(stream)=io.local_connect(socket,3000)? {let ack=io.local_exchange_line(stream,"quit")?;return ok(0);}
+        return err("Gitbox desktop is not running");
+    }
+    let bound=io.local_bind(socket)?;
+    if let some(listener)=bound {
+        let mut cli=path("gitbox");
+        if let some(bin)=fs.parent(process.executable()?) {
+            let sibling=fs.join(bin,"gitbox");
+            if fs.exists(sibling)? {cli=sibling;}
+        }
+        let mut endpoint=fs.join(directory,"display.sock");
+        if framebuffer!="" {endpoint=path(framebuffer);}
+        let view=if framebuffer=="" {desktop.resume_virtual(sdk_path(),layout,directory)?} else {desktop.open(sdk_path(),layout,framebuffer,keyboard,pointer)?};
+        io.write_line(fs.display(endpoint))?;
+        let signals=task.signals();
+        spawn gui_accept(listener,view,signals,endpoint);
+        let result=gui_events(view,cli);
+        task.mark(signals,"closed");
+        return result;
+    }
+    if let some(stream)=io.local_connect(socket,15000)? {
+        let display=io.local_exchange_line(stream,"activate")?;
+        io.write_line(display)?;return ok(0);
+    }
+    return err("Gitbox desktop exited during activation");
+}
+fn main() -> int {
+    match gui_command(args()) {ok(code) {return code;} err(reason) {stderr(text_join(["gitbox-gtk",reason],": "));return 1;}}
+}

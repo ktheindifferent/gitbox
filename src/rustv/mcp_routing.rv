@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std fs;
+use std bytes;
+use std json;
+use std text;
+use std encoding;
+use std task;
+use std math;
+
+json struct McpRoute(text repository,f64 score,list<text> reasons);
+struct McpShard(McpRepository repo,McpIndexStats stats,list<McpIndexedFile> files,map<text,bool> postings);
+struct McpLoadedShard(bool warm,McpRepository repo,McpIndexStats stats,list<McpIndexedFile> files);
+struct McpRetrievalState(task.Cache<McpShard> shards,task.Cache<map<text,bool>> catalogs,task.Cache<json.Value> snapshots,task.Cache<McpGlobalIndex> global,option<McpIndexControl> control,option<McpSharedDaemon> daemon);
+fn mcp_retrieval_state(McpWorkspace ws) -> McpRetrievalState {
+    return McpRetrievalState(task.cache(mcp_index_limit(ws.config,"max_loaded_shards",4)),task.cache(list_len(ws.repositories)),task.cache(3),task.cache(1),none(),none());
+}
+fn mcp_loaded_names(McpRetrievalState state) -> list<text> {return task.cache_keys(state.shards);}
+fn mcp_route_catalog(McpRetrievalState state,McpRepository repo) -> map<text,bool> {
+    if let some(catalog)=task.cache_peek(state.catalogs,repo.name) {return catalog;}
+    let mut inputs=[repo.name,repo.relative_root,text_join(repo.tags," ")];
+    for name in ["README.md","README","README.rst","Cargo.toml","package.json","pyproject.toml","go.mod","pom.xml","build.gradle","build.gradle.kts","Gemfile","composer.json","Package.swift","CMakeLists.txt"] {
+        if let ok(data)=fs.read_scoped_regular(repo.root,name,262144) {
+            let prefix=if bytes.len(data)>65536 {bytes.index_range(data,0,some(65536),false)} else {data};
+            if let ok(raw)=encoding.text(prefix) {push(inputs,raw);}
+        }
+    }
+    let mut values=map<text,bool>();
+    for term in mcp_tokenize(text_join(inputs," ")) {put(values,term,true);}
+    task.cache_put(state.catalogs,repo.name,values);
+    return values;
+}
+fn mcp_route_sort(McpRoute route) -> int {return 18446744073709551615-math.bits64(route.score);}
+fn mcp_route(McpWorkspace ws,McpRetrievalState state,text query,option<text> selected,list<text> tags,int limit) -> result<list<McpRoute>> {
+    if let some(name)=selected {let repo=mcp_repo(ws,name)?;return ok([McpRoute(name,100.0f64,["explicit repository filter"])]);}
+    let terms=mcp_terms(query,24);
+    let needle=text.ascii_lower(query);
+    let mut choices=list<McpRoute>();
+    let mut global_boost=map<text,f64>();
+    if let some(global)=task.cache_peek(state.global,"index") {
+        if let ok(ranked)=mcp_rank(ws,global.files,query,none(),tags,"hybrid",20) {
+            for hit in ranked.hits {
+                let previous=option_unwrap_or(map_get(global_boost,hit.repository),0.0f64);
+                put(global_boost,hit.repository,previous+hit.score*8.0f64);
+            }
+        }
+    }
+    for repo in ws.repositories {
+        let mut allowed=true;
+        for tag in tags {if !cli_one_of(tag,repo.tags) {allowed=false;}}
+        if !allowed {continue;}
+        let mut score=option_unwrap_or(json.real(repo.weight),1.0f64)*0.05f64;
+        let mut reasons=list<text>();
+        let identity=text.ascii_lower(text_join([repo.name,repo.relative_root]," "));
+        if text_contains(needle,text.ascii_lower(repo.name)) {score+=12.0f64;push(reasons,"repository name appears in query");}
+        let catalog=mcp_route_catalog(state,repo);
+        let mut found=0;
+        for term in terms {
+            if text_contains(identity,term) {score+=5.0f64;push(reasons,text_join(["name/path matches ",text.debug_literal(term)],""));}
+            for tag in repo.tags {if text_contains(text.ascii_lower(tag),term) {score+=7.0f64;push(reasons,text_join(["tag matches ",text.debug_literal(term)],""));break;}}
+            if let some(yes)=map_get(catalog,term) {score+=1.5f64;found+=1;}
+        }
+        if found>0 {push(reasons,text_join([int_text(found)," manifest/README term matches"],""));}
+        if let some(shard)=task.cache_peek(state.shards,repo.name) {
+            let mut indexed=0;
+            for term in terms {if let some(posting)=map_get(shard.postings,term) {indexed+=1;}}
+            if indexed>0 {score+=math.real(indexed)*3.0f64;push(reasons,text_join([int_text(indexed)," warm-shard term matches"],""));}
+        }
+        if let some(boost)=map_get(global_boost,repo.name) {score+=boost;push(reasons,"global index hit");}
+        if list_len(reasons)==0 {push(reasons,"weighted deterministic fallback");}
+        push(choices,McpRoute(repo.name,score,reasons));
+    }
+    let mut result_routes=list<McpRoute>();
+    for route in sorted_by(choices,mcp_route_sort) {
+        push(result_routes,route);
+        if list_len(result_routes)>=limit {break;}
+    }
+    return ok(result_routes);
+}
+fn mcp_store_shard(McpRetrievalState state,McpRepository repo,McpIndexStats stats) -> result<McpLoadedShard> {
+    let name=repo.name;
+    let ordered = mcp_ordered_files(stats.entries, [repo])?;
+    let mut postings = map<text,bool>();
+    for entry in ordered {
+        for chunk in entry.chunks {
+            for word in map_iter_keys(chunk.frequencies) {put(postings, word, true);}
+        }
+    }
+    task.cache_put(state.shards,name,McpShard(repo,stats,ordered,postings));
+    return ok(McpLoadedShard(false,repo,stats,ordered));
+}
+fn mcp_shard_identity(McpWorkspace ws,McpRepository repo) -> result<text> {
+    return ok(encoding.sha1(encoding.bytes(text_join(["gitbox-mcp-repository-shard-v1",mcp_workspace_identity(ws)?,repo.name,fs.display(repo.root)],encoding.text(hex"00")?))));
+}
+fn mcp_shard_cache(text identity) -> path {
+    return fs.join(fs.join(mcp_cache_base(),"gitbox/mcp/rustv/shards"),text_join([identity,".json.zst"],""));
+}
+fn mcp_narrowed(McpWorkspace ws,McpRepository repo) -> McpWorkspace {
+    return McpWorkspace(repo.root,repo.root,[repo.root],[repo],ws.config);
+}
+fn mcp_ready_shard(McpWorkspace ws,McpRetrievalState state,text name,int max_size) -> result<option<McpLoadedShard>> {
+    if let some(shard)=task.cache_get(state.shards,name) {return ok(some(McpLoadedShard(true,shard.repo,shard.stats,shard.files)));}
+    let repo=mcp_repo(ws,name)?;if repo.artifact && max_size<=16777216 {return ok(none());}
+    let identity=mcp_shard_identity(ws,repo)?;
+    let stats=mcp_hot_index(mcp_narrowed(ws,repo),mcp_shard_cache(identity),some(identity),max_size)?;
+    if let some(saved)=stats {return ok(some(mcp_store_shard(state,repo,saved)?));}
+    return ok(none());
+}
+fn mcp_load_shard(McpWorkspace ws,McpRetrievalState state,text name) -> result<McpLoadedShard> {
+    match mcp_ready_shard(ws,state,name,536870912) {
+        ok(state) {if let some(ready)=state {return ok(ready);}}
+        err(reason) {stderr(text_join(["[gitbox-mcp] ignoring unusable hot index: ",reason],""));}
+    }
+    let repo=mcp_repo(ws,name)?;let id=mcp_shard_identity(ws,repo)?;
+    let file=mcp_shard_cache(id);
+    let made=fs.create_dirs(option_unwrap_or(fs.parent(file),path(".")))?;
+    let guard=fs.lock(fs.sibling(file,"",".lock")?)?;
+    let stats=mcp_build_controlled_index(mcp_narrowed(ws,repo),file,true,false,some(id),state.control)?;
+    return mcp_store_shard(state,repo,stats);
+}

@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Generated from Gitbox ac2fcf9 src/app.rs with rustv-import.
+enum Provider {
+    GitHub,
+    Gitea,
+    GitLab,
+}
+
+fn parse_provider_name(text value) -> option<Provider> {
+    let rustvimport_0 = value;
+    if (rustvimport_0 == "github") {
+        return some(Provider::GitHub);
+    }
+    if (rustvimport_0 == "gitea") {
+        return some(Provider::Gitea);
+    }
+    if (rustvimport_0 == "gitlab") {
+        return some(Provider::GitLab);
+    }
+    return none();
+}
+
+fn default_token_env(Provider provider) -> text {
+    match provider {
+        Provider::GitHub {
+            return "GITHUB_TOKEN";
+        }
+        Provider::Gitea {
+            return "GITEA_TOKEN";
+        }
+        Provider::GitLab {
+            return "GITLAB_TOKEN";
+        }
+    }
+}
+
+fn default_token_command(Provider provider) -> text {
+    match provider {
+        Provider::GitHub {
+            return "gh auth token";
+        }
+        Provider::Gitea {
+            return "pass show gitea/token";
+        }
+        Provider::GitLab {
+            return "glab auth token";
+        }
+    }
+}

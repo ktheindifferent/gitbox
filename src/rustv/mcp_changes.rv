@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std text;
+use std bytes;
+use std fs;
+use std encoding;
+use std json;
+use std git;
+
+json struct McpChangedSymbol(text name,text kind,text path,int line,text change);
+struct McpChangeSummary(list<text> paths,list<McpChangedSymbol> symbols);
+json struct McpChangedReport(text repository,text scope,option<text> base,option<text> head,list<text> changed_paths,list<McpChangedSymbol> changed_symbols);
+json struct McpCompared(text repository,text base,text head,list<text> changed_paths,list<McpChangedSymbol> changed_symbols,bool truncated,int redacted_sensitive_files,int omitted_policy_paths,int redactions,text diff);
+fn mcp_change_spec(text scope,option<text> base,option<text> head) -> result<unit> {
+    if !cli_one_of(scope,["working","staged","commit"]) {return err("scope must be working, staged, or commit");}
+    if scope=="commit" {if let none()=base {return err("base is required when scope is commit");}}
+    else {
+        if let some(value)=base {return err("base and head are only valid for commit scope");}
+        if let some(value)=head {return err("base and head are only valid for commit scope");}
+    }
+    if let some(revision)=base {mcp_validate_revision(revision,"base")?;}
+    if let some(revision)=head {mcp_validate_revision(revision,"head")?;}
+    return ok(());
+}
+fn mcp_patch_name(text line,text prefix) -> option<text> {
+    let raw=option_unwrap_or(text.strip_suffix(line,"\t"),line);
+    let mut name=raw;
+    if let some(quoted)=text.strip_prefix(raw,"\"") {
+        let content=text.strip_suffix(quoted,"\"")?;
+        let data=encoding.bytes(content);
+        let mut i=0;let mut out=list<int>();
+        while i<bytes.len(data) {
+            let mut ch=byte_at(data,i);i+=1;
+            if ch==92 {
+                if i>=bytes.len(data) {return none();}
+                ch=byte_at(data,i);i+=1;
+                if ch==116 {ch=9;} else if ch==110 {ch=10;} else if ch==114 {ch=13;}
+                else if ch>=48 && ch<=51 {
+                    if i+2>bytes.len(data) {return none();}
+                    let b=byte_at(data,i);let c=byte_at(data,i+1);i+=2;
+                    if b<48 || b>55 || c<48 || c>55 {return none();}
+                    ch=(ch-48)*64+(b-48)*8+c-48;
+                } else if ch!=34 && ch!=92 {return none();}
+            }
+            push(out,ch);
+        }
+        if let ok(s)=encoding.text(bytes.from_octets(out)?) {name=s;} else {return none();}
+    }
+    return text.strip_prefix(name,prefix);
+}
+fn mcp_hunk_start(text raw,text prefix) -> option<int> {
+    let part=text.strip_prefix(raw,prefix)?;
+    if let ok(number)=parse_int(text.first_segment(part,",")) {return some(number);}
+    return none();
+}
+fn mcp_symbol_change(McpWorkspace ws,McpIndexSymbol symbol,text file,text change) -> McpChangedSymbol {
+    return McpChangedSymbol(mcp_git_field(ws,symbol.name,1000),symbol.kind,file,symbol.line,change);
+}
+fn mcp_change_text(McpRepository repo,text file,bool previous,text scope,option<text> base,option<text> head) -> option<text> {
+    if scope=="working" && !previous {
+        if let ok(data)=fs.read_scoped_regular(repo.root,file,2097152) {
+            if bytes.contains_any(data,hex"00") {return none();}
+            if let ok(source)=encoding.text(data) {return some(source);}
+        }
+        return none();
+    }
+    let mut revision: option<text> = none();
+    if scope=="staged" && previous {revision=some("HEAD");}
+    if scope=="commit" {revision=if previous {base} else {some(option_unwrap_or(head,"HEAD"))};}
+    return git.snapshot_text(repo.root,revision,file,2097152);
+}
+fn mcp_changed_file(McpChangedSymbol row) -> text {return row.path;}
+fn mcp_changed_line(McpChangedSymbol row) -> int {return row.line;}
+fn mcp_changed_name(McpChangedSymbol row) -> text {return row.name;}
+fn mcp_changed_label(McpChangedSymbol row) -> text {return row.change;}
+fn mcp_change_summary(McpWorkspace ws,McpRepository repo,text scope,option<text> base,option<text> head) -> result<McpChangeSummary> {
+    let diff=mcp_repository_diff(ws,repo,scope,base,head,none(),0)?;
+    let mut before: option<text> = none();let mut after: option<text> = none();
+    let mut old=0;let mut new_line=0;let mut hunk=false;
+    let rules=mcp_index_rules()?;
+    let mut found=list<McpChangedSymbol>();
+    let mut touched=map<text,list<int>>();
+    let mut direct=map<text,bool>();
+    for line in text_split(diff.patch,"\n") {
+        if text.starts_with(line,"diff --git ") {before=none();after=none();hunk=false;continue;}
+        if !hunk {
+            if let some(location)=text.strip_prefix(line,"--- ") {before=mcp_patch_name(location,"a/");continue;}
+            if let some(location)=text.strip_prefix(line,"+++ ") {after=mcp_patch_name(location,"b/");continue;}
+        }
+        if let some(ranges)=text.strip_prefix(line,"@@ ") {
+            let fields=text_split(ranges," ");
+            if list_len(fields)>=3 && fields[2]=="@@" {
+                if let some(left)=mcp_hunk_start(fields[0],"-") {if let some(right)=mcp_hunk_start(fields[1],"+") {old=left;new_line=right;hunk=true;}}
+            }
+            continue;
+        }
+        if !hunk || text.starts_with(line,"\\") {continue;}
+        let mut source="";let mut number=0;let mut change="";let mut location: option<text> = none();
+        if let some(added)=text.strip_prefix(line,"+") {source=added;number=new_line;change="added";location=after;new_line+=1;}
+        else if let some(deleted)=text.strip_prefix(line,"-") {source=deleted;number=old;change="removed";location=before;old+=1;}
+        else {old+=1;new_line+=1;continue;}
+        if let some(file)=location {
+            if !mcp_path_allowed(ws,file) {continue;}
+            if number==0 {number=1;}
+            let key=text_join([change,file],"/");
+            let mut positions=option_unwrap_or(map_get(touched,key),list<int>());
+            push(positions,number);put(touched,key,positions);
+            if let some(symbol)=mcp_symbol_at(rules,source,number) {
+                let labeled=mcp_symbol_change(ws,symbol,file,change);
+                push(found,labeled);put(direct,json.encode_record([file,labeled.name,change])?,true);
+            }
+        }
+    }
+    for key in map_keys(touched) {
+        let pair=text.split_once(key,"/")?;
+        let change=pair[0];let file=pair[1];
+        if let some(raw)=mcp_change_text(repo,file,change=="removed",scope,base,head) {
+            let mut definitions=list<McpIndexSymbol>();let mut n=0;
+            for line in text_split(raw,"\n") {n+=1;if let some(def)=mcp_symbol_at(rules,line,n) {push(definitions,def);}}
+            let mut idx=0;let mut previous: option<McpIndexSymbol> = none();
+            for position in option_unwrap_or(map_get(touched,key),list<int>()) {
+                while idx<list_len(definitions) && definitions[idx].line<=position {previous=some(definitions[idx]);idx+=1;}
+                if let some(def)=previous {if let none()=map_get(direct,json.encode_record([file,def.name,change])?) {push(found,mcp_symbol_change(ws,def,file,"modified"));}}
+            }
+        }
+    }
+    let ordered=sorted_by(sorted_by(sorted_by(sorted_by(found,mcp_changed_label),mcp_changed_name),mcp_changed_line),mcp_changed_file);
+    let mut symbols=list<McpChangedSymbol>();
+    let mut last="";
+    for row in ordered {let key=json.encode_record([row.path,int_text(row.line),row.name,row.change])?;if key!=last {push(symbols,row);last=key;}}
+    return ok(McpChangeSummary(diff.paths,symbols));
+}
+fn mcp_changed_symbols(McpWorkspace ws,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,["repository","scope","base","head"])?;
+    let name=mcp_required_text(args,"repository")?;
+    let repo=mcp_repo(ws,name)?;
+    let scope=option_unwrap_or(mcp_optional_text(args,"scope")?,"working");
+    let base=mcp_optional_text(args,"base")?;let head=mcp_optional_text(args,"head")?;
+    mcp_change_spec(scope,base,head)?;
+    let summary=mcp_change_summary(ws,repo,scope,base,head)?;
+    let mut rows=list<text>();
+    for change in summary.symbols {push(rows,text_join(["- ",change.kind," ",change.name," at ",change.path,":",int_text(change.line)],""));}
+    let message=text_join([int_text(list_len(summary.paths))," changed paths and ",int_text(list_len(summary.symbols))," likely changed symbols in ",name,":\n",text_join(rows,"\n")],"");
+    return mcp_success(message,json.value(McpChangedReport(name,scope,base,head,summary.paths,summary.symbols))?);
+}
+fn mcp_compare_refs(McpWorkspace ws,json.Value args) -> result<json.Value> {
+    mcp_argument_keys(args,["repository","base","head","context_lines"])?;
+    let name=mcp_required_text(args,"repository")?;
+    let repo=mcp_repo(ws,name)?;
+    let base=mcp_required_text(args,"base")?;
+    let head=option_unwrap_or(mcp_optional_text(args,"head")?,"HEAD");
+    mcp_validate_revision(base,"base")?;mcp_validate_revision(head,"head")?;
+    let context=option_unwrap_or(mcp_optional_int(args,"context_lines")?,3);
+    if context>20 {return err("context_lines must be between 0 and 20");}
+    let summary=mcp_change_summary(ws,repo,"commit",some(base),some(head))?;
+    let diff=mcp_repository_diff(ws,repo,"commit",some(base),some(head),none(),context)?;
+    let safe=mcp_git_sanitize(ws,diff.patch)?;
+    let truncated=if diff.truncated {" (truncated)"} else {""};
+    let message=text_join(["Comparison ",name,": ",base,"..",head,"; ",int_text(list_len(summary.paths))," changed paths, ",int_text(list_len(summary.symbols))," changed symbols",truncated,"\n",safe.content],"");
+    return mcp_success(message,json.value(McpCompared(name,base,head,summary.paths,summary.symbols,diff.truncated,diff.omitted,diff.omitted,safe.count,safe.content))?);
+}
+
+json struct McpRevisionChange(text repository,list<text> changed_paths,list<McpChangedSymbol> changed_symbols);
+json struct McpRevisionFailure(text repository,text reason);
+json struct McpVersionImpact(text base,text head,list<McpRevisionChange> changed_repositories,list<text> dependent_repositories,list<McpEdge> dependency_evidence,list<McpRevisionFailure> revision_unavailable,text limitations);
+fn mcp_version_impact(McpWorkspace ws,json.Value args,McpRetrievalState state) -> result<json.Value> {
+    mcp_argument_keys(args,["base","head","repository","limit"])?;
+    let base=mcp_required_text(args,"base")?;
+    let head=option_unwrap_or(mcp_optional_text(args,"head")?,"HEAD");
+    let selected=mcp_optional_text(args,"repository")?;
+    let limit=option_unwrap_or(mcp_optional_int(args,"limit")?,100);
+    mcp_validate_revision(base,"base")?;mcp_validate_revision(head,"head")?;
+    if limit<1 || limit>500 {return err("limit must be between 1 and 500");}
+    let mut repos=ws.repositories;
+    if let some(name)=selected {repos=[mcp_repo(ws,name)?];}
+    let mut changed=list<McpRevisionChange>();let mut failed=list<McpRevisionFailure>();let mut modified=map<text,bool>();
+    for repo in repos {
+        if repo.artifact {continue;}
+        match mcp_change_summary(ws,repo,"commit",some(base),some(head)) {
+            ok(summary) {if list_len(summary.paths)>0 {put(modified,repo.name,true);push(changed,McpRevisionChange(repo.name,summary.paths,summary.symbols));}}
+            err(reason) {push(failed,McpRevisionFailure(repo.name,text.truncate_utf8(reason,1000)));}
+        }
+        if list_len(changed)+list_len(failed)>=limit {break;}
+    }
+    let index=mcp_global_index(ws,state)?;
+    let graph=mcp_dependency_graph(ws,index.files);
+    let mut edges=list<McpEdge>();let mut affected=map<text,bool>();
+    for edge in graph.edges {
+        if let some(name)=edge.to_repository {if let some(found)=map_get(modified,name) {
+            push(edges,edge);put(affected,edge.from_repository,true);if list_len(edges)==limit {break;}
+        }}
+    }
+    let message=text_join(["Version impact ",base,"..",head,": ",int_text(list_len(changed))," changed repositories and ",int_text(map_len(affected))," dependent repositories."],"");
+    return mcp_success(message,json.value(McpVersionImpact(base,head,changed,map_keys(affected),edges,failed,"Only refs already present in each local repository are compared; no fetch or repository code execution occurs."))?);
+}
+
+json struct McpCompareArgs(text repository,text base,text head,int context_lines);
+json struct McpImpactArgs(text repository,text scope,text base,text head,int limit);
+json struct McpRecentArgs(text repository,text revision,int limit);
+json struct McpChangeContext(text repository,text base,text head,list<json.Value> commits,bool commits_truncated,json.Value comparison,json.Value impact,bool network_used,text limitations);
+fn mcp_first_message(json.Value result_value) -> text {
+    if let some(value)=json.get(result_value,"content") {if let ok(rows)=json.array(value) {if list_len(rows)>0 {return option_unwrap_or(mcp_field(rows[0],"text"),"");}}}
+    return "";
+}
+fn mcp_change_context(McpWorkspace ws,json.Value args,McpRetrievalState state) -> result<json.Value> {
+    mcp_argument_keys(args,["repository","base","head","context_lines","commit_limit","impact_limit"])?;
+    let name=mcp_required_text(args,"repository")?;
+    let repo=mcp_repo(ws,name)?;
+    let base=mcp_required_text(args,"base")?;
+    let head=option_unwrap_or(mcp_optional_text(args,"head")?,"HEAD");
+    mcp_validate_revision(base,"base")?;mcp_validate_revision(head,"head")?;
+    let context=option_unwrap_or(mcp_optional_int(args,"context_lines")?,3);
+    if context>20 {return err("context_lines must be between 0 and 20");}
+    let commits_max=option_unwrap_or(mcp_optional_int(args,"commit_limit")?,20);
+    if commits_max<1 || commits_max>50 {return err("commit_limit must be between 1 and 50");}
+    let impact_max=option_unwrap_or(mcp_optional_int(args,"impact_limit")?,100);
+    if impact_max<1 || impact_max>500 {return err("impact_limit must be between 1 and 500");}
+    let cmp=mcp_compare_refs(ws,json.value(McpCompareArgs(name,base,head,context))?)?;
+    let revisions=text_join([base,"..",head],"");
+    let recent=mcp_git_history(ws,json.value(McpRecentArgs(name,revisions,commits_max))?)?;
+    let empty=json.parse("{}")?;
+    let history=mcp_member(recent,"structuredContent",empty);
+    let commits=json.array(mcp_member(history,"commits",json.parse("[]")?))?;
+    let truncated=mcp_flag(history,"truncated",false)?;
+    let impact=mcp_impact(ws,json.value(McpImpactArgs(name,"commit",base,head,impact_max))?,state)?;
+    let mut lines=[text_join(["Commit-to-commit context for ",name,": ",revisions,"\n\nCommits (newest first):"],"")];
+    if list_len(commits)==0 {push(lines,"- none");}
+    for c in commits {push(lines,text_join(["- ",text.truncate_utf8(mcp_string(c,"hash","")?,12)," ",mcp_string(c,"author","")?," — ",mcp_string(c,"subject","")?," (",mcp_string(c,"date","")?,")"],""));}
+    push(lines,"");push(lines,"Comparison:");push(lines,mcp_first_message(cmp));
+    push(lines,"");push(lines,mcp_first_message(impact));
+    let content=McpChangeContext(name,base,head,commits,truncated,mcp_member(cmp,"structuredContent",empty),mcp_member(impact,"structuredContent",empty),false,"Uses only local Git objects and the current local retrieval index; it never fetches or pulls remotes.");
+    return mcp_success(text_join(lines,"\n"),json.value(content)?);
+}

@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std bytes;
+use std encoding;
+use std text;
+
+struct TrainingText(text content, text encoding_name);
+
+// BOMs take precedence. Otherwise sample up to 16 KiB for alternating NULs.
+fn training_utf16_endian(bytes data) -> option<bool> {
+    let length=bytes.len(data);
+    if length<16 || length%2!=0 {return none();}
+    if bytes.starts_with(data,hex"fffe") {return some(true);}
+    if bytes.starts_with(data,hex"feff") {return some(false);}
+    let sample=if length<16384 {length} else {16384};
+    let pairs=sample/2;
+    let mut even=0;
+    let mut odd=0;
+    let mut i=0;
+    while i<sample {
+        if byte_at(data,i)==0 {even+=1;}
+        if byte_at(data,i+1)==0 {odd+=1;}
+        i+=2;
+    }
+    if odd*10>=pairs*6 && even*10<=pairs*2 {return some(true);}
+    if even*10>=pairs*6 && odd*10<=pairs*2 {return some(false);}
+    return none();
+}
+
+fn decode_training_text(bytes data) -> option<TrainingText> {
+    let little=training_utf16_endian(data)?;
+    let bom=if little {hex"fffe"} else {hex"feff"};
+    let mut start=0;
+    if bytes.starts_with(data,bom) {
+        start=2;
+        if data[2..4]==bom {start=4;}
+    }
+    let decoded=encoding.decode_utf16(data[start..],little,33554432)?;
+    if text.has_control_except(decoded,"\r\n\t") {return none();}
+    if text.nonspace_count(decoded)<32 || text.alnum_count(decoded)<8 {return none();}
+    return some(TrainingText(decoded,if little {"UTF-16LE"} else {"UTF-16BE"}));
+}
+
+fn binary_format_hint(text path_name,bytes data) -> text {
+    let filename=text.ascii_lower(text.last_segment(path_name,"/"));
+    if bytes.len(data)>=128 && data[120..128]==hex"1c5f0000f5c1f5c1" {return "Windows Common Log File System (CLFS) base log";}
+    if (text_contains(filename,"fstxlogcontainer") || text_contains(filename,"fstxktmlogcontainer"))
+        && bytes.starts_with(data,hex"15000100") {return "Windows Common Log File System (CLFS) container";}
+    if bytes.starts_with(data,b"LOGG") && text.ends_with(filename,".blf") {return "Vector Binary Logging Format (BLF)";}
+    if bytes.starts_with(data,hex"7f454c46") {return "ELF executable/object";}
+    if bytes.starts_with(data,b"MZ") {return "DOS/Windows executable";}
+    if bytes.starts_with(data,hex"0061736d") {return "WebAssembly module";}
+    if bytes.starts_with(data,hex"cafebabe") {return "Java class";}
+    if bytes.starts_with(data,hex"53514c69746520666f726d6174203300") {return "SQLite database";}
+    if bytes.all_in_set(data,hex"00") {return "zero-filled binary artifact";}
+    return "unknown binary artifact";
+}
+
+fn binary_synopsis_language(text format_hint) -> text {
+    if text_contains(format_hint,"CLFS") {return "Windows CLFS binary synopsis";}
+    return "Binary artifact synopsis";
+}

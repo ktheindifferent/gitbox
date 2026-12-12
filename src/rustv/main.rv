@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std io;
+use std env;
+use std text;
+use std csv;
+use std json;
+
+fn donate() -> result<int> {
+    io.write_line("gitbox is GPL-3.0-only free software.")?;
+    io.write_line("Donations are optional and do not unlock features or change license terms.")?;
+    match env.get("GITBOX_DONATE_URL") {
+        some(value) {let url = text.trim(value); if url != "" {io.write_line(url)?; return ok(0);} }
+        none() {}
+    }
+    io.write_line("No donation URL is configured.")?;
+    io.write_line("Set GITBOX_DONATE_URL to show a funding link from this command.")?;
+    return ok(0);
+}
+fn run(list<path> raw_arguments) -> result<int> {
+    let mut arguments = raw_arguments;
+    let mut extension = false;
+    if list_len(arguments) > 0 {
+        let first = path_text(arguments[0])?;
+        if first == "--rustv-library" {return public_api_command(arguments);}
+        if first == "mcp" { return mcp_cli(arguments); }
+        if first == "help" && list_len(arguments) == 1 {
+            io.write_line(cli_usage())?;
+            io.write_line("")?;
+            io.write_line(sdk_usage())?;
+            return ok(0);
+        }
+        extension = cli_one_of(first, ["desktop", "snapshot", "dataset", "extract", "identity", "--rustv-service-worker"]);
+        if extension && list_len(arguments) == 2 && cli_one_of(path_text(arguments[1])?, ["--help", "-h"]) {
+            io.write_line(sdk_usage())?;
+            return ok(0);
+        }
+    }
+    if !extension {arguments = standard_cli_arguments(arguments)?;}
+    let count = list_len(arguments);
+    let command = path_text(arguments[0])?;
+    if command == "--help" {io.write_line(cli_usage())?; return ok(0);}
+    if command=="desktop" {return desktop_command(arguments);}
+    if command=="service" {return service_command(arguments);}
+    if command=="--rustv-service-worker" && count==2 {return timer_worker(path_text(arguments[1])?);}
+    if command=="credential" {return credential_command(arguments);}
+    if command=="init" {return interactive_init(arguments);}
+    if command == "donate" {return donate();}
+    if command == "config" && count >= 2 {return config_command(path_text(arguments[1])?,arguments);}
+    if command == "extract" && count == 3 { return extract_file(arguments[1], arguments[2]); }
+    if command == "doctor" {return doctor(arguments);}
+    if command == "sync" { return sync_account(arguments); }
+    if command == "list" { return list_account(arguments); }
+    if command == "identity" && count == 2 {io.write_line(json.encode_record(snapshot_identity(arguments[1])?)?)?; return ok(0);}
+    if command == "dataset" { return dataset_command(arguments); }
+    if command == "snapshot" {
+        if count < 4 || count > 5 {return err("usage: gitbox snapshot REPOSITORY OUTPUT PREFIX [--compress]");}
+        let compress = count == 5;
+        if compress && path_text(arguments[4])? != "--compress" { return err("expected --compress"); }
+        let stats = write_archive(arguments[1], arguments[2], path_text(arguments[3])?,compress)?;
+        io.write_line(csv.row([stats.commit_id,int_text(stats.included_files),int_text(stats.excluded_files),int_text(stats.bytes)]))?;
+        return ok(0);
+    }
+    return err(text_join(["unsupported invocation of",command]," "));
+}
+fn main() -> int {
+    match run(args()) { ok(code) {return code;} err(reason) {stderr(text_join(["gitbox",reason],": "));return 1;} }
+}

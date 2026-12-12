@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std fs;
+use std text;
+use std json;
+use std io;
+use std service;
+use std vault;
+
+fn timer_worker(text name) -> result<int> {
+    if name!="gitbox-sync" {return err("unknown Gitbox timer");}
+    let finished=service.serve(name)?;
+    return ok(0);
+}
+fn service_command(list<path> args) -> result<int> {
+    let count=list_len(args);
+    if count<2 {return err("expected service install, start, status or remove");}
+    let action=path_text(args[1])?;
+    if action=="install" {
+        if count<3 {return err("service install requires a target directory");}
+        let mut job=[path("sync"),args[2]];
+        list_extend(job,args[3..]);
+        push(job,path("--json"));
+        let plan=sync_plan(job)?;
+        if plan.scope!="account" {return err("service install requires account syntax");}
+        let mut config_selected=false;
+        for arg in job {if path_text(arg)?=="--config" || path_text(arg)?=="--no-default-config" {config_selected=true;}}
+        if !config_selected {
+            if plan.sources[0].configured {push(job,path("--config"));push(job,config_path()?);}
+            else {push(job,path("--no-default-config"));}
+        }
+        let installed=service.install_on_login("gitbox-sync","--rustv-service-worker",job,60,300,[path("service"),path("start")])?;
+        io.write_line("installed gitbox-sync.timer")?;
+        return ok(0);
+    }
+    if count!=2 && !(count==4 && path_text(args[2])?=="--config") {return err("expected service start|status|remove [--config FILE]");}
+    if action=="status" {
+        let status=service.status("gitbox-sync")?;
+        io.write_line(text_join(["gitbox-sync.timer",status]," "))?;
+        return ok(if text.starts_with(status,"active ") {0} else {3});
+    }
+    if action=="remove" || action=="uninstall" {
+        let removed=service.remove("gitbox-sync")?;
+        io.write_line("removed gitbox-sync.timer")?;
+        return ok(0);
+    }
+    if action=="start" {
+        let started=service.start("gitbox-sync","--rustv-service-worker")?;
+        io.write_line("started gitbox-sync.timer")?;
+        return ok(0);
+    }
+    return err("expected service install, start, status or remove");
+}
+fn credential_command(list<path> args) -> result<int> {
+    let count=list_len(args);
+    if count<2 {return err("expected credential store, get, delete or list");}
+    let action=path_text(args[1])?;
+    if action=="import" {return credential_import(args);}
+    if action!="store" && action!="get" && action!="delete" && action!="list" {return err("unknown credential command");}
+    let base=if action=="list" {2} else {3};
+    let mut config=path("");
+    if count==base {config=config_path()?;}
+    else if count==base+2 && path_text(args[base])?=="--config" {config=args[base+1];}
+    else {return err("expected credential list or credential store|get|delete NAME [--config FILE]");}
+    let dir=vault_directory(config);
+    if action=="list" {
+        let names=vault.names(dir)?;
+        for name in names {io.write_line(name)?;}
+        return ok(0);
+    }
+    let name=path_text(args[2])?;
+    if action=="store" {
+        let secret=option_unwrap_or(io.secret_line(text_join(["Enter secret for ",name,":"],""))?,"");
+        vault.set(dir,name,text.trim_end(secret))?;
+        io.write_line(text_join(["stored",name]," "))?;
+    } else if action=="get" {
+        match vault.get(dir,name)? {
+            some(secret) {io.write_line(secret)?;}
+            none() {return err(text_join(["credential",json.encode_record(name)?,"was not found"]," "));}
+        }
+    } else {
+        if vault.delete(dir,name)? {io.write_line(text_join(["deleted",name]," "))?;}
+        else {io.write_line(text_join(["credential",name,"did not exist"]," "))?;}
+    }
+    return ok(0);
+}
+
+fn vault_directory(path config) -> path {
+    let mut root=path(".");
+    match fs.parent(config) {some(parent) {root=parent;} none() {}}
+    return fs.join(root,"credentials.rustv");
+}
+fn required_secret(path dir,text name) -> result<text> {
+    match vault.get(dir,name)? {
+        some(value) {return ok(value);}
+        none() {return err(text_join(["missing named Git credential",name], " "));}
+    }
+}

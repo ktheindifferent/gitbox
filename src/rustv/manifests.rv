@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std encoding;
+use std fs;
+use std git;
+use std json;
+
+json struct ExportManifest(text schema_version, text fingerprint, text commit_id, int included_files, int excluded_files, int bytes, int output_size, text output_sha1);
+fn stored_manifest(path file) -> result<ExportManifest> {return json.decode(encoding.text(fs.read_regular_bounded(file,1048576)?)?);}
+fn verified_export(path output, path sidecar, text fingerprint, text commit) -> bool {
+    match stored_manifest(sidecar) {
+        ok(manifest) {
+            if manifest.schema_version!="gitbox.export-manifest.v2" || manifest.fingerprint!=fingerprint || manifest.commit_id!=commit {return false;}
+            match fs.digest(output) {
+                ok(digest) {return manifest.output_size==digest.size && manifest.output_sha1==digest.sha1;}
+                err(reason) {return false;}
+            }
+        }
+        err(reason) {return false;}
+    }
+}
+fn export_fingerprint(Forge forge, ListedRepo row,text raw,text current,SyncOptions options,text kind) -> result<text> {
+    let archive=kind=="archive";
+    let base_profile=dataset_profile(options.compress,!archive && options.documents,!archive && options.binaries)?;
+    let profile=if archive {base_profile} else {research_profile(options.research,base_profile)};
+    let hash_input=if archive {""} else {text_join([forge.base,row.source,raw],"")};
+    let hash=encoding.sha1(encoding.bytes(hash_input));
+    let fingerprint=text_join([text_join(["gitbox-",kind,"-v1"],""),current,profile,hash],":");
+    return ok(fingerprint);
+}
+// A failed cleanup can leave a manifest after its loose row has gone.
+// Only retire a stamped v2 sidecar bound to the current repository metadata.
+fn retire_orphan_manifest(Forge forge, ListedRepo row, text raw, path output) -> result<unit> {
+    let file = export_manifest_path(output);
+    if !fs.entry_exists(file)? {return ok(());}
+    let stamp = fs.file_stamp(file)?;
+    let record: ExportManifest = json.decode(encoding.text(fs.read_stamped(file, stamp, 1048576)?)?)?;
+    let parts = text_split(record.fingerprint, ":");
+    let metadata = encoding.sha1(encoding.bytes(text_join([forge.base, row.source, raw], "")));
+    if record.schema_version!="gitbox.export-manifest.v2" || list_len(parts)!=4
+        || parts[0]!="gitbox-parquet-v1" || parts[1]!=record.commit_id || parts[3]!=metadata
+        || !is_hex(record.commit_id, 40) || !is_hex(record.output_sha1, 40) {
+        return err("cannot verify orphaned Parquet export manifest");
+    }
+    let valid = normalized_profile(parts[2])?;
+    if fs.entry_exists(output)? {return err("loose Parquet file appeared during retirement");}
+    return fs.remove_stamped(file, stamp);
+}
+
+fn publish_export(Forge forge, ListedRepo row, text raw, path checkout, SyncOptions options, text kind, ShardState index) -> result<Publication> {
+    let archive = kind=="archive";
+    let output=export_file(options.root,row.full_name,kind)?;
+    let made=fs.create_dirs(usable_parent(output)?)?;
+    let sidecar=export_manifest_path(output);
+    let current=git.commit(git.open(checkout)?)?;
+    let fingerprint=export_fingerprint(forge,row,raw,current,options,kind)?;
+    if !archive {
+        match verified_part(index,fingerprint)? {
+            some(part) {
+                let retained=retain_dataset(forge,row,options.root)?;
+                return ok(Publication("unchanged","record already verified in immutable shard",part,none()));
+            }
+            none() {}
+        }
+    }
+    if verified_export(output,sidecar,fingerprint,current) {
+        if !archive {let retained=retain_dataset(forge,row,options.root)?;}
+        return ok(Publication("unchanged","",output,none()));
+    }
+    let mut previous: option<fs.FileStamp> = none();
+    if !archive && (options.research.minimum>0 || options.research.dangerous) {
+        let file = receipt_path(options.root, row.full_name)?;
+        if let some(stored) = existing_receipt(file, forge.base, forge.provider, row.source, row.full_name)? {
+            previous = some(stored.stamp);
+            if let some(reused) = reuse_filtered_dataset(forge, row, options, index, output, current, stored)? {
+                return ok(reused);
+            }
+        }
+    }
+    let started=report_export(forge,kind,row.full_name,"writing",fs.display(output),"")?;
+    let mut details="";
+    let mut stats=ArchiveStats("",0,0,0);
+    if archive {stats=write_archive(checkout,output,row.full_name,options.compress)?;}
+    else {
+        let outcome=write_dataset(checkout,output,forge.base,forge.provider,row.source,row.full_name,raw,options.compress,options.documents,options.binaries,options.research)?;
+        stats=outcome.stats;
+        details=conversion_summary(outcome.conversions);
+        if stats.commit_id!=current {return err("repository HEAD changed during export");}
+        match outcome.receipt {
+            some(receipt) {return exclude_dataset(forge, row, raw, options, index, output, receipt, previous);}
+            none() {}
+        }
+    }
+    if stats.commit_id!=current {return err("repository HEAD changed during export");}
+    let digest=fs.digest(output)?;
+    let manifest=ExportManifest("gitbox.export-manifest.v2",fingerprint,current,stats.included_files,stats.excluded_files,stats.bytes,digest.size,digest.sha1);
+    let written=fs.replace_text_with_mode(sidecar,json.encode_pretty(manifest)?,export_file_mode())?;
+    if !archive {let retained=retain_dataset(forge,row,options.root)?;}
+    let message=text_join([int_text(stats.included_files)," files, ",int_text(stats.excluded_files)," excluded, ",details,int_text(stats.bytes)," bytes, commit ",current],"");
+    return ok(Publication("written",message,output,none()));
+}
+
+fn export_file(path root,text name,text kind) -> result<path> {
+    let archive=kind=="archive";
+    let directory = if archive {".gitbox/archives/"} else {".gitbox/parquet/"};
+    let suffix = if archive {".tar.zst"} else {".parquet"};
+    let relative=text_join([directory,name,suffix],"");
+    return fs.checked_join(root,relative);
+}

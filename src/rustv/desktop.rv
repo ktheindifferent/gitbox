@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std io;
+use std desktop;
+use std process;
+use std json;
+use std env;
+use std fs;
+use std text;
+
+json struct DesktopForm(text title,list<list<text>> fields,list<list<text>> checks,list<list<text>> actions,list<text> columns);
+fn desktop_form() -> result<text> {
+    let mut folder="";
+    match env.path("HOME") {some(home) {folder=fs.display(home);} none() {}}
+    let fields=[["folder","Sync folder",folder,"directory"],["backup","Backup remote template",""]];
+    let checks=[["dry","Dry run"],["lfs","Git LFS"],["prune","Report removed repositories"]];
+    let actions=[["doctor","Check"],["list","List"],["sync","Sync now"],["install","Enable timer"],["remove","Remove timer"],["vault","Credential names"],["clear","Clear"]];
+    return json.encode_record(DesktopForm("Gitbox",fields,checks,actions,["Repository","Status"]));
+}
+fn desktop_job(desktop.Session view,DesktopAction event) -> result<int> {
+    if event.action=="directory" {return desktop_directory(view,event);}
+    let proc=process.start_self(desktop_args(event)?)?;
+    while true {
+        match process.next_line(proc)? {
+            some(line) {let shown=desktop_output(view,line)?;}
+            none() {return process.finish(proc);}
+        }
+    }
+    return ok(1);
+}
+fn desktop_command(list<path> args) -> result<int> {
+    let count=list_len(args);
+    let layout=desktop_form()?;
+    if count==3 && path_text(args[1])?=="--snapshot" {
+        let saved=desktop.snapshot(sdk_path(),layout,args[2])?;
+        return ok(0);
+    }
+    if count==3 && path_text(args[1])?=="--session" {
+        let session=desktop.virtual(sdk_path(),layout,args[2])?;
+        io.write_line(fs.display(fs.join(args[2],"display.sock")))?;
+        return desktop_events(session);
+    }
+    let mut fb="";
+    let mut keyboard="";
+    let mut pointer="";
+    let mut i=1;
+    while i<count {
+        let flag=path_text(args[i])?;
+        i=i+1;if i==count {return err("desktop option requires a device path");}
+        let value=path_text(args[i])?;i=i+1;
+        if flag=="--framebuffer" {fb=value;}
+        else if flag=="--keyboard" {keyboard=value;}
+        else if flag=="--pointer" {pointer=value;}
+        else {return err("unknown desktop option");}
+    }
+    let view=desktop.open(sdk_path(),layout,fb,keyboard,pointer)?;
+    return desktop_events(view);
+}
+fn desktop_events(desktop.Session view) -> result<int> {
+    while true {
+        match desktop.next(view)? {
+            some(raw) {
+                let action=json.decode(raw)?;
+                match desktop_job(view,action) {
+                    ok(code) {let done=desktop.update(view,"done",if code==0 {"Done"} else {text_join(["Exit status",int_text(code)]," ")},"")?;}
+                    err(reason) {let failed=desktop.update(view,"done",reason,"")?;}
+                }
+            }
+            none() {return ok(0);}
+        }
+    }
+    return ok(0);
+}

@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std io;
+use std encoding;
+use std fs;
+use std json;
+use std math;
+use std text;
+
+json struct McpExpectedPath(option<text> repository,text path);
+json struct McpEvalCase(text query,option<text> repository,option<list<text>> tags,option<text> expected_tool,option<list<text>> expected_symbols,list<McpExpectedPath> expected);
+json struct McpEvalResult(text repository,text path,int start_line,f64 score);
+json struct McpEvalRow(text query,option<int> matched_rank,option<int> adaptive_matched_rank,list<McpRoute> adaptive_routes,int adaptive_elapsed_ms,int warm_elapsed_ms,text recommended_tool,option<text> expected_tool,list<text> expected_symbols,option<int> lexical_matched_rank,option<int> semantic_matched_rank,list<McpEvalResult> top_results,list<McpEvalResult> adaptive_top_results);
+json struct McpLatency(int p50,int p95,int max);
+json struct McpEvalAdaptive(f64 recall_at_k,f64 mean_reciprocal_rank,f64 route_recall,McpLatency latency_ms,McpLatency warm_latency_ms);
+json struct McpEvalSelection(int cases,f64 accuracy);
+json struct McpEvalReport(int cases,int limit,f64 recall_at_k,f64 mean_reciprocal_rank,f64 ndcg_at_k,f64 lexical_recall_at_k,f64 offline_semantic_recall_at_k,f64 citation_validity,McpEvalSelection tool_selection,McpEvalAdaptive adaptive,list<McpEvalRow> results);
+
+fn mcp_query_contains(text value,list<text> terms) -> bool {
+    for term in terms {if text_contains(value,term) {return true;}}return false;
+}
+fn mcp_recommended(text query) -> text {
+    let lower=text.ascii_lower(query);
+    if mcp_query_contains(lower,["who owns","ownership","hotspot"]) {return "repository_ownership";}
+    if mcp_query_contains(lower,["when changed","introduced","commit history"]) {return "search_history";}
+    if mcp_query_contains(lower,["at tag","at revision","old version"]) {return "search_code_at_ref";}
+    if mcp_query_contains(lower,["impact","blast radius"]) {return "impact_analysis";}
+    if mcp_query_contains(lower,["which test","tests should"]) {return "recommend_tests";}
+    if mcp_query_contains(lower,["dependency","architecture","repositories depend"]) {return "repository_graph";}
+    if mcp_query_contains(lower,["definition","where is the symbol"]) {return "find_symbol";}
+    if mcp_query_contains(lower,["sarif","coverage","junit","sbom"]) {return "engineering_artifacts";}
+    return "get_context";
+}
+fn mcp_eval_hits(list<McpSearchHit> hits,map<text,text> excluded,int limit) -> list<McpSearchHit> {
+    let mut items=list<McpSearchHit>();
+    for hit in hits {
+        if let some(path_name)=map_get(excluded,hit.repository) {if hit.path==path_name {continue;}}
+        push(items,hit);if list_len(items)==limit {break;}
+    }
+    return items;
+}
+fn mcp_eval_rank(list<McpSearchHit> hits,McpEvalCase entry) -> option<int> {
+    for index, hit in hits {
+        for expected in entry.expected {
+            if let some(repo)=expected.repository {if repo!=hit.repository {continue;}}
+            if text.ends_with(hit.path,expected.path) {return some(index+1);}
+        }
+    }
+    return none();
+}
+fn mcp_eval_summary(list<McpSearchHit> hits) -> list<McpEvalResult> {
+    let mut out=list<McpEvalResult>();for hit in hits {push(out,McpEvalResult(hit.repository,hit.path,hit.start_line,mcp_round_score(hit.score)));}return out;
+}
+fn mcp_eval_latency(list<int> samples) -> McpLatency {
+    let n=list_len(samples);let mut ordered=samples;list_sort(ordered);
+    return McpLatency(ordered[(n*50+99)/100-1],ordered[(n*95+99)/100-1],ordered[n-1]);
+}
+fn mcp_eval_fraction(int a,int b) -> f64 {return math.real(a)/math.real(if b==0 {1} else {b});}
+
+fn mcp_eval(McpWorkspace ws,path questions,int limit) -> result<int> {
+    let resolved=fs.canonical(questions);
+    if let err(reason)=resolved {return err(text_join(["failed to resolve eval file ",fs.display(questions),": ",reason],""));}
+    let file=resolved?;
+    if mcp_file_size(file)>16777216 {return err("retrieval eval file exceeds 16 MiB");}
+    let data=fs.read_bounded(file,16777216);
+    if let err(reason)=data {return err(text_join(["failed to read eval file ",fs.display(questions),": ",reason],""));}
+    let mut exclusions=map<text,text>();
+    for repo in ws.repositories {if let some(relative)=fs.relative_to(file,repo.root) {if let some(name)=fs.to_text(relative) {put(exclusions,repo.name,name);}}}
+    let parse_text=encoding.text(data?);
+    if let err(reason)=parse_text {return err(text_join(["invalid retrieval eval JSON: ",reason],""));}
+    let decoded: result<list<McpEvalCase>> = json.decode(parse_text?);
+    if let err(reason)=decoded {return err(text_join(["invalid retrieval eval JSON: ",reason],""));}
+    let cases=decoded?;let n=list_len(cases);
+    if n==0 || n>10000 {return err("retrieval eval must contain between 1 and 10000 cases");}
+    let global=mcp_retrieval_state(ws);let adaptive=mcp_retrieval_state(ws);
+    let loaded=mcp_global_index(ws,global)?;
+    let route_limit=mcp_index_limit(ws.config,"route_repositories",4);
+    let mut results=list<McpEvalRow>();let mut latencies=list<int>();let mut warm_times=list<int>();
+    let mut ranks=0.0f64;let mut adaptive_ranks=0.0f64;let mut dcg=0.0f64;
+    let mut matched=0;let mut adaptive_matched=0;let mut routed=0;
+    let mut lexical_count=0;let mut semantic_count=0;let mut valid=0;let mut citations=0;let mut tool_cases=0;let mut tools_correct=0;
+    for entry in cases {
+        if text.byte_len(entry.query)>1024 {return err("query is too long; maximum is 1024 bytes");}
+        if text.has_control(entry.query) {return err("query cannot contain control characters");}
+        let tags=option_unwrap_or(entry.tags,list<text>());
+        let hybrid=mcp_global_search(ws,global,entry.query,entry.repository,tags,"hybrid",20)?;
+        let hits=mcp_eval_hits(hybrid.hits,exclusions,limit);
+        let rank=mcp_eval_rank(hits,entry);
+        if let some(r)=rank {matched+=1;ranks+=1.0f64/math.real(r);dcg+=math.ln64(2.0f64)/math.ln64(math.real(r+1));}
+        for hit in hits {citations+=1;if hit.content!="" && hit.start_line>0 && hit.end_line>=hit.start_line {valid+=1;}}
+        let lexical=mcp_global_search(ws,global,entry.query,entry.repository,tags,"lexical",limit)?;
+        let lex=mcp_eval_rank(mcp_eval_hits(lexical.hits,exclusions,limit),entry);if let some(r)=lex {lexical_count+=1;}
+        let semantic=mcp_global_search(ws,global,entry.query,entry.repository,tags,"semantic",limit)?;
+        let sem=mcp_eval_rank(mcp_eval_hits(semantic.hits,exclusions,limit),entry);if let some(r)=sem {semantic_count+=1;}
+        let first=mcp_adaptive_search(ws,adaptive,entry.query,entry.repository,tags,"hybrid",20,route_limit)?;
+        let from_shards=mcp_eval_hits(first.hits,exclusions,limit);
+        let shard_rank=mcp_eval_rank(from_shards,entry);if let some(r)=shard_rank {adaptive_matched+=1;adaptive_ranks+=1.0f64/math.real(r);}
+        let mut reached=false;
+        for expected in entry.expected {if let some(repo)=expected.repository {for route in first.trace.routes {if route.repository==repo {reached=true;break;}}} else {reached=true;}if reached {break;}}
+        if reached {routed+=1;}
+        let warm=mcp_adaptive_search(ws,adaptive,entry.query,entry.repository,tags,"hybrid",20,route_limit)?;
+        push(latencies,first.trace.elapsed_ms);push(warm_times,warm.trace.elapsed_ms);
+        let tool=mcp_recommended(entry.query);
+        if let some(expected)=entry.expected_tool {tool_cases+=1;if expected==tool {tools_correct+=1;}}
+        push(results,McpEvalRow(entry.query,rank,shard_rank,first.trace.routes,first.trace.elapsed_ms,warm.trace.elapsed_ms,tool,entry.expected_tool,option_unwrap_or(entry.expected_symbols,list<text>()),lex,sem,mcp_eval_summary(hits),mcp_eval_summary(from_shards)));
+    }
+    let routing=McpEvalAdaptive(mcp_eval_fraction(adaptive_matched,n),adaptive_ranks/math.real(n),mcp_eval_fraction(routed,n),mcp_eval_latency(latencies),mcp_eval_latency(warm_times));
+    let report=McpEvalReport(n,limit,mcp_eval_fraction(matched,n),ranks/math.real(n),dcg/math.real(n),mcp_eval_fraction(lexical_count,n),mcp_eval_fraction(semantic_count,n),mcp_eval_fraction(valid,citations),McpEvalSelection(tool_cases,mcp_eval_fraction(tools_correct,tool_cases)),routing,results);
+    io.write_line(json.encode_record_pretty(json.value(report)?)?)?;
+    return ok(0);
+}

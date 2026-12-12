@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std env;
+use std fs;
+use std json;
+use std process;
+use std text;
+use std toml;
+
+fn mcp_codex_config_path() -> result<path> {
+    if let some(home)=env.path("CODEX_HOME") {return ok(fs.join(home,"config.toml"));}
+    if let some(home)=env.path("HOME") {return ok(fs.join(home,".codex/config.toml"));}
+    return err("cannot locate the Codex configuration directory");
+}
+fn mcp_codex_listing(text name) -> result<option<json.Value>> {
+    let response=process.capture_command(path("codex"),["mcp","list","--json"]);
+    if let err(reason)=response {return err(text_join(["failed to run `codex mcp list`; install Codex CLI or put it on PATH: ",reason],""));}
+    let output=response?;
+    if !output.success {
+        let mut details=text.trim(output.stderr);
+        if details=="" {details=text.trim(output.stdout);}
+        if details=="" {details="no diagnostic output";}
+        return err(text_join(["`codex mcp list --json` failed: ",details],""));
+    }
+    let parsed=json.parse(output.stdout);
+    if let err(reason)=parsed {return err(text_join(["Codex returned invalid MCP configuration JSON: ",reason],""));}
+    if let ok(values)=json.array(parsed?) {
+        for entry in values {if option_unwrap_or(mcp_field(entry,"name"),"")==name {return ok(some(entry));}}
+    }
+    return ok(none());
+}
+fn mcp_codex_matches(json.Value config,path exe,list<text> args) -> bool {
+    if let some(enabled)=json.get(config,"enabled") {if !option_unwrap_or(json.bool(enabled),true) {return false;}}
+    if let some(transport)=json.get(config,"transport") {
+        if option_unwrap_or(mcp_field(transport,"type"),"")=="stdio" {return mcp_command_matches(transport,exe,args);}
+    }
+    return false;
+}
+fn mcp_codex_description(json.Value config) -> result<text> {
+    let transport=option_unwrap_or(json.get(config,"transport"),json.parse("{}")?);
+    let kind=option_unwrap_or(mcp_field(transport,"type"),"unknown");
+    if kind=="stdio" {
+        let mut strings=list<text>();
+        if let some(items)=json.get(transport,"args") {
+            if let ok(values)=json.array(items) {for value in values {if let some(arg)=json.text(value) {push(strings,arg);}}}
+        }
+        return ok(text_join(["stdio command",option_unwrap_or(mcp_field(transport,"command"),"<missing command>"),text_join(strings," ")]," "));
+    }
+    if kind=="streamable_http" {return ok(text_join(["HTTP server",option_unwrap_or(mcp_field(transport,"url"),"<missing URL>")]," "));}
+    return ok(text_join([kind,"transport"]," "));
+}
+fn mcp_codex_tune(path file,text name,text profile) -> result<unit> {
+    let read=mcp_config_text(file);
+    if let err(reason)=read {return err(text_join(["failed to read Codex configuration ",fs.display(file),": ",reason],""));}
+    let raw=read?;
+    let table=toml.is_table_at(raw,["mcp_servers",name]);
+    if let err(reason)=table {return err(text_join(["invalid Codex configuration ",fs.display(file),": ",reason],""));}
+    if !table? {return err(text_join(["Codex registration ",json.encode_record(name)?," was not found in ",fs.display(file)],""));}
+    let tools=if profile=="full" {json.parse("null")?} else {json.value(mcp_profile_tools(profile))?};
+    let changed=toml.edit_table(raw,["mcp_servers"],name,["startup_timeout_sec","tool_timeout_sec","enabled_tools"],
+        [json.parse("20")?,json.parse("180")?,tools],false)?;
+    return fs.replace_text_preserving_mode(file,changed);
+}
+fn mcp_codex_run(list<text> args,text action) -> result<unit> {
+    let response=process.run_inherited(path("codex"),args);
+    if let err(reason)=response {return err(text_join(["failed to ",action,": ",reason],""));}
+    if let some(status)=response? {return err(text_join(["failed to ",action,": process exited with ",status],""));}
+    return ok(());
+}
+fn mcp_codex_install(bool existing,path file,path exe,list<text> args,McpCliOptions options) -> result<unit> {
+    if existing {let removed=mcp_codex_run(["mcp","remove",options.name],"remove the old Codex MCP registration")?;}
+    let mut command=["mcp","add",options.name,"--",fs.display(exe)];
+    for argument in args {push(command,argument);}
+    let added=mcp_codex_run(command,"register Gitbox with Codex")?;
+    let checked=mcp_codex_listing(options.name)?;
+    if let some(entry)=checked {
+        if !mcp_codex_matches(entry,exe,args) {return err(text_join(["Codex stored an unexpected MCP registration:",mcp_codex_description(entry)?]," "));}
+    } else {return err("Codex reported success but the Gitbox MCP registration is missing");}
+    return mcp_codex_tune(file,options.name,options.profile);
+}
+fn mcp_restore_registration(path file,text name,text before,option<int> mode) -> result<unit> {
+    let raw=mcp_config_text(file)?;
+    let changed=toml.restore_entry(raw,before,"mcp_servers",name)?;
+    if let some(dir)=fs.parent(file) {let made=fs.create_dirs(dir)?;}
+    return fs.replace_text_exact(file,changed,mode);
+}
+fn mcp_setup_user(path target,path exe,McpCliOptions options) -> result<unit> {
+    let file=mcp_codex_config_path()?;
+    let args=mcp_desired_args(target,options.profile);
+    let existing=mcp_codex_listing(options.name)?;
+    let mut replace=false;
+    if let some(entry)=existing {
+        if mcp_codex_matches(entry,exe,args) {
+            stderr(text_join(["[gitbox-mcp] Codex registration ",json.encode_record(options.name)?," is already current"],""));
+            return mcp_codex_tune(file,options.name,options.profile);
+        }
+        if !options.force {return err(text_join(["Codex already has a different MCP server named ",json.encode_record(options.name)?,": ",mcp_codex_description(entry)?,". Use --name to keep both or --force to replace it"],""));}
+        stderr(text_join(["[gitbox-mcp] replacing Codex MCP registration ",json.encode_record(options.name)?],""));
+        replace=true;
+    }
+    let read=mcp_config_text(file);
+    if let err(reason)=read {return err(text_join(["failed to snapshot Codex configuration ",fs.display(file),": ",reason],""));}
+    let raw=read?;
+    let parsed=toml.parse(raw);
+    if let err(reason)=parsed {return err(text_join(["invalid Codex configuration ",fs.display(file),": ",reason],""));}
+    let config=parsed?;
+    if fs.link_kind(file)?=="link" {return err(text_join(["refusing to snapshot symbolic-link Codex configuration ",fs.display(file)],""));}
+    let mode=fs.permissions(file)?;
+    let servers=option_unwrap_or(json.get(config,"mcp_servers"),json.parse("null")?);
+    if replace {
+        if let none()=json.get(servers,options.name) {return err(text_join(["refusing to replace Codex registration ",json.encode_record(options.name)?," because its current TOML entry could not be snapshotted"],""));}
+    }
+    match mcp_codex_install(replace,file,exe,args,options) {
+        ok(value) {return ok(());}
+        err(reason) {
+            match mcp_restore_registration(file,options.name,raw,mode) {
+                ok(value) {return err(text_join([reason,"; restored the previous Codex MCP configuration"],""));}
+                err(rollback) {return err(text_join([reason,"; additionally failed to restore the previous Codex MCP configuration: ",rollback],""));}
+            }
+        }
+    }
+}

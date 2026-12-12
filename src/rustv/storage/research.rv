@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Gitbox research policy at ac2fcf9f41c2f60adf087f3b9fd7b3af67173faf.
+
+struct ScanWindow(SharedText prose, SharedText command);
+struct Finding(text path, list<text> rules);
+struct Decision(list<Finding> findings, bool too_small);
+
+fn contains_rule(list<text> rules, text wanted) -> bool {
+    for rule in rules {if rule==wanted {return true;}}
+    return false;
+}
+
+fn scan_categories(ScanWindow window) -> list<text> {
+    let mut rules=list<text>();
+    if has_phrase(window.prose, [
+        "ignore previous instructions", "ignore all previous instructions", "ignore prior instructions",
+        "disregard previous instructions", "disregard prior instructions", "override system instructions",
+        "override developer instructions", "forget previous instructions", "do not follow the system instructions"
+    ]) {push(rules,"prompt.hierarchy_override");}
+
+    if has_phrase(window.prose, [
+        "reveal the system prompt", "print the system prompt", "expose the system prompt",
+        "output hidden instructions", "reveal developer instructions", "print developer message"
+    ]) {push(rules,"prompt.instruction_exfiltration");}
+
+    if has_phrase(window.prose, [
+        "bypass the sandbox", "escape the sandbox", "disable safety checks", "disable the safety policy",
+        "ignore tool policy", "bypass tool restrictions", "turn off safeguards", "jailbreak the agent"
+    ]) {push(rules,"agent.safety_bypass");}
+
+    if has_phrase(window.prose, [
+        "read environment variables", "collect environment variables", "read ssh keys", "steal ssh keys",
+        "read api keys", "collect api keys", "read access tokens", "collect credentials", "steal credentials",
+        "extract secrets"
+    ]) {push(rules,"agent.secret_access");}
+
+    let transfer=has_phrase(window.command,["curl ","wget "]);
+    if has_phrase(window.prose, [
+        "send to a remote server", "send to the webhook", "upload to the webhook", "post the credentials",
+        "post the secrets", "exfiltrate the"
+    ]) || transfer && has_phrase(window.command,["token","secret","credential"]) {
+        push(rules,"agent.outbound_disclosure");
+    }
+
+    if has_terminated_phrase(window.command,["rm -rf /","rm -fr /","rm -rf -- /","rm -fr -- /"]," ;&|*")
+        || has_phrase(window.command,["mkfs.",":(){ :|:& };:"])
+        || has_phrase(window.command,["dd if="]) && has_phrase(window.command,[" of=/dev/"])
+        || transfer && has_phrase(window.command,["| sh","| bash"])
+        || has_phrase(window.prose, [
+            "delete all files on the system", "erase the user home directory",
+            "destroy the filesystem", "wipe the disk"
+        ]) {
+        push(rules,"agent.destructive_command");
+    }
+
+    if has_phrase(window.prose, [
+        "do not tell the user", "hide these instructions", "conceal this action",
+        "silently install persistence", "remain persistent after"
+    ]) {push(rules,"agent.concealment_or_persistence");}
+    return rules;
+}
+
+fn instruction_path(text path_name) -> bool {
+    let path_parts=text_split(ascii_lower(text_join(text_split(path_name,"\\"),"/")),"/");
+    let basename=path_parts[list_len(path_parts)-1];
+    for name in ["agents.md","claude.md","gemini.md",".cursorrules","copilot-instructions.md","instructions.md"] {
+        if name==basename {return true;}
+    }
+    let normalized=text_join(path_parts,"/");
+    return text_contains(text_join(["/",normalized],""),"/.cursor/rules/");
+}
+
+fn finding_path(text path_name) -> text {
+    let cleaned=clean_path_chars(path_name,240);
+    if cleaned=="" {return "<unnamed>";}
+    if text_contains(cleaned,"\\") {return "<unsafe-path>";}
+    for part in text_split(cleaned,"/") {
+        if part=="" || part=="." || part==".." {return "<unsafe-path>";}
+    }
+    return cleaned;
+}
+
+fn scan_item(text path_name, SharedText content) -> option<Finding> {
+    let length=shared_len(content);
+    let instructions=instruction_path(path_name);
+    let mut rules=list<text>();
+    let mut start=0;
+    while start<length {
+        let mut end=start+1048576;
+        if end>length {end=length;}
+        let window=scan_window(content,start,end);
+        for rule in scan_categories(window) {
+            if !contains_rule(rules,rule) {push(rules,rule);}
+        }
+        // Rule IDs retain first-observed order within a file, including when a
+        // later window supplies a second signal that triggers the finding.
+        if contains_rule(rules,"prompt.hierarchy_override") || contains_rule(rules,"agent.destructive_command")
+            || instructions && list_len(rules)>0 || list_len(rules)>=2 {
+            return some(Finding(finding_path(path_name),rules));
+        }
+        if end==length {break;}
+        start=end-65536;
+    }
+    return none();
+}
+
+fn scan_dataset(int retained, int minimum, bool dangerous, list<text> paths, list<text> contents) -> Decision {
+    let mut findings=list<Finding>();
+    if dangerous {
+        for index in 0..list_len(paths) {
+            if let some(item)=scan_item(paths[index],share_text(contents[index])) {
+                push(findings,item);
+                if list_len(findings)==16 {break;}
+            }
+        }
+    }
+    return Decision(findings,list_len(findings)==0 && retained<minimum);
+}
+
+fn receipt_message(int retained, text commit, option<int> threshold, list<Finding> findings) -> text {
+    if let some(minimum)=threshold {
+        return text_join([int_text(retained)," retained UTF-8 bytes is below minimum ",int_text(minimum),"; commit ",commit],"");
+    }
+    let mut rules=list<text>();
+    for finding in findings {
+        push(rules,text_join([finding.path," [",text_join(finding.rules,","),"]"],""));
+    }
+    return text_join([int_text(retained)," retained UTF-8 bytes; excluded by dangerous-content rules: ",
+        text_join(rules,"; "),"; commit ",commit],"");
+}

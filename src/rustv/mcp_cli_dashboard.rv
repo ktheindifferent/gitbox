@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std encoding;
+use std fs;
+use std io;
+use std json;
+use std text;
+
+fn mcp_pad(text value,int width,bool left) -> text {
+    let length=text.char_count(value);
+    if length>=width {return value;}
+    let padding=text.repeat(" ",width-length);
+    if left {return text_join([padding,value],"");}
+    return text_join([value,padding],"");
+}
+fn mcp_format_top(McpTop s) -> text {
+    let state=if s.daemon_running {"running"} else {"stopped"};
+    let mut lines=[text_join(["Gitbox MCP — daemon ",state],""),
+        text_join(["Calls: ",int_text(s.total_calls),"  Errors: ",int_text(s.total_errors),"  Shards: ",int_text(s.shard_cache_hits)," warm / ",int_text(s.shard_cache_misses)," cold  Invalidations: ",int_text(s.index_invalidations),"  Watch events: ",int_text(s.watcher_events)],""),
+        text_join(["Cache: ",int_text(s.cache_bytes/1048576)," MiB  Log: ",int_text(s.log_bytes/1024)," KiB"],""),"","Tool activity:"];
+    let mut groups=map<int,list<McpTopTool>>();
+    for tool in s.tools {
+        let key=18446744073709551615-tool.calls;
+        let mut group=option_unwrap_or(map_take(groups,key),list<McpTopTool>());
+        push(group,tool);put(groups,key,group);
+    }
+    let mut n=0;
+    for key in map_keys(groups) {
+        if let some(tools)=map_take(groups,key) {
+            for tool in tools {
+                push(lines,text_join(["  ",mcp_pad(tool.name,28,false)," ",mcp_pad(int_text(tool.calls),6,true)," calls  ",mcp_pad(int_text(tool.errors),5,true)," errors  avg ",mcp_pad(int_text(tool.average_latency_ms),6,true)," ms  max ",mcp_pad(int_text(tool.max_latency_ms),6,true)," ms"],""));
+                n+=1;if n==20 {break;}
+            }
+        }
+        if n==20 {break;}
+    }
+    if n==0 {push(lines,"  no persisted tool calls yet");}
+    return text_join(lines,"\n");
+}
+fn mcp_html_escape(text value) -> text {
+    let safe=text_replace(text_replace(value,"&","&amp;"),"<","&lt;");
+    return text_replace(text_replace(text_replace(safe,">","&gt;"),"\"","&quot;"),"'","&#39;");
+}
+fn mcp_dashboard_html(McpTop s) -> text {
+    let mut rendered=list<text>();
+    for tool in s.tools {
+        push(rendered,text_join(["<tr><td>",mcp_html_escape(tool.name),"</td><td>",int_text(tool.calls),"</td><td>",int_text(tool.errors),"</td><td>",int_text(tool.average_latency_ms)," ms</td><td>",int_text(tool.max_latency_ms)," ms</td></tr>"],""));
+    }
+    return text_join([
+        "<!doctype html>",
+        "<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
+        "<title>Gitbox MCP dashboard</title><style>",
+        ":root{--bg:#0b1020;--panel:#121a2d;--ink:#e8edf7;--muted:#91a0ba;--accent:#72e1b8;--warn:#ffcb6b}",
+        "*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at top,#17243d,var(--bg) 45%);color:var(--ink);font:15px/1.5 ui-sans-serif,system-ui,sans-serif}",
+        "main{max-width:1100px;margin:auto;padding:40px 24px}h1{margin:0;font-size:32px}.sub{color:var(--muted);margin:4px 0 28px}",
+        ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px}.card{background:color-mix(in srgb,var(--panel) 92%,transparent);border:1px solid #273553;border-radius:14px;padding:18px;box-shadow:0 14px 45px #0005}",
+        ".value{font-size:28px;font-weight:750;color:var(--accent)}.label{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.08em}",
+        "section{margin-top:24px}table{width:100%;border-collapse:collapse;background:var(--panel);border-radius:14px;overflow:hidden}th,td{text-align:left;padding:11px 14px;border-bottom:1px solid #26324c}th{color:var(--muted);font-size:12px;text-transform:uppercase}code{color:var(--warn);overflow-wrap:anywhere}",
+        text_join(["</style></head><body><main><h1>Gitbox MCP</h1><p class=\"sub\">Private local multi-repository retrieval dashboard · generated ",int_text(s.updated_unix_seconds),"</p>"],""),
+        text_join(["<div class=\"grid\"><div class=\"card\"><div class=\"value\">",if s.daemon_running {"running"} else {"stopped"},"</div><div class=\"label\">daemon</div></div><div class=\"card\"><div class=\"value\">",int_text(s.total_calls),"</div><div class=\"label\">tool calls</div></div><div class=\"card\"><div class=\"value\">",int_text(s.total_errors),"</div><div class=\"label\">errors</div></div><div class=\"card\"><div class=\"value\">",int_text(s.shard_cache_hits),"/",int_text(s.shard_cache_misses),"</div><div class=\"label\">warm / cold shards</div></div><div class=\"card\"><div class=\"value\">",int_text(s.cache_bytes/1048576)," MiB</div><div class=\"label\">persistent cache</div></div></div>"],""),
+        text_join(["<section><h2>Tool activity</h2><table><thead><tr><th>Tool</th><th>Calls</th><th>Errors</th><th>Average</th><th>Maximum</th></tr></thead><tbody>",text_join(rendered,""),"</tbody></table></section>"],""),
+        text_join(["<section class=\"card\"><div class=\"label\">Local paths</div><p>Socket <code>",mcp_html_escape(fs.display(s.paths.socket)),"</code><br>Log <code>",mcp_html_escape(fs.display(s.paths.log)),"</code><br>Metrics <code>",mcp_html_escape(fs.display(s.paths.metrics)),"</code></p></section>"],""),
+        "</main></body></html>"
+    ],"\n");
+}
+fn mcp_dashboard(McpWorkspace ws,McpCliOptions options) -> result<int> {
+    let mut last=mcp_top_snapshot(ws)?;
+    if options.command=="top" && options.json_output {
+        io.write_line(json.encode_record_pretty(json.value(last)?)?)?;return ok(0);
+    }
+    if let some(file)=options.html {
+        let wrote=fs.replace_text_with_mode(file,mcp_dashboard_html(last),0o600)?;
+        io.write_line(text_join(["Wrote private local Gitbox dashboard to ",fs.display(file)],""))?;
+        return ok(0);
+    }
+    let interactive=options.command=="dashboard" && !options.once && io.stdout_terminal();
+    while true {
+        if interactive {let clear=io.write_text(encoding.text(hex"1b5b324a1b5b48")?)?;}
+        io.write_line(mcp_format_top(last))?;
+        if !interactive {break;}
+        let sent=io.write_text("\nRefreshing every 2s; press Ctrl-C to exit.\n")?;
+        sleep(2000);
+        last=mcp_top_snapshot(ws)?;
+    }
+    return ok(0);
+}

@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std json;
+use std text;
+
+fn mcp_evidence(text repo,text file,text source,text category,option<text> severity,option<text> status,text name,text message,int line,option<text> target,option<int> target_line) -> McpEngineeringFact {
+    let mut bounded=none();
+    if let some(path_name)=target {bounded=some(text.truncate_utf8(path_name,1000));}
+    return McpEngineeringFact(source,category,severity,status,text.truncate_utf8(name,512),mcp_cache_safe(text.truncate_utf8(message,4000)),repo,file,if line==0 {1} else {line},bounded,target_line);
+}
+fn mcp_xml_attribute(text tag,text key) -> option<text> {
+    if let ok(parts)=text.split_once(tag,text_join([key,"=\""],"")) {if let ok(value)=text.split_once(parts[1],"\"") {return some(value[0]);}}
+    return none();
+}
+fn mcp_diagnostic(text repo,text file,json.Value value,int line,list<text> lines,bool stream) -> option<McpEngineeringFact> {
+    let mut nested=mcp_at_text(value,"/message/message");
+    let flat=mcp_field(value,"message");
+    if let some(direct)=flat {if !stream {nested=none();}}
+    if let some(message)=nested {
+        let level=option_unwrap_or(mcp_at_text(value,"/message/level"),if stream {option_unwrap_or(mcp_field(value,"level"),"diagnostic")} else {"diagnostic"});
+        let mut target=mcp_at_text(value,"/message/spans/0/file_name");let mut at=mcp_at_int(value,"/message/spans/0/line_start");
+        if stream {if let none()=target {target=mcp_field(value,"file");} if let none()=at {at=mcp_at_int(value,"/line");}}
+        return some(mcp_evidence(repo,file,"compiler","compiler",some(level),none(),level,message,if stream {line} else {mcp_source_line(lines,message)},target,at));
+    }
+    if let some(message)=flat {
+        let level=option_unwrap_or(mcp_field(value,"level"),"diagnostic");
+        return some(mcp_evidence(repo,file,"compiler","compiler",some(level),none(),level,message,if stream {line} else {mcp_source_line(lines,message)},mcp_field(value,"file"),mcp_at_int(value,"/line")));
+    }
+    return none();
+}
+fn mcp_extract_engineering(text repo,text file,text raw,list<text> lines) -> list<McpEngineeringFact> {
+    let lower=text.ascii_lower(file);let name=text.last_segment(lower,"/");
+    let mut out=list<McpEngineeringFact>();
+    if text.ends_with(lower,".sarif") || text.ends_with(lower,".json") {
+        if let ok(value)=json.parse(raw) {
+            if text.ends_with(lower,".sarif") || text.ends_with(lower,".sarif.json") {
+                for run in mcp_json_items(value,"/runs") {
+                    let tool=option_unwrap_or(mcp_at_text(run,"/tool/driver/name"),"SARIF");
+                    for result in mcp_json_items(run,"/results") {
+                        let rule=option_unwrap_or(mcp_field(result,"ruleId"),"finding");
+                        let message=option_unwrap_or(mcp_at_text(result,"/message/text"),"SARIF finding");
+                        push(out,mcp_evidence(repo,file,tool,"security",mcp_field(result,"level"),none(),rule,message,mcp_source_line(lines,rule),mcp_at_text(result,"/locations/0/physicalLocation/artifactLocation/uri"),mcp_at_int(result,"/locations/0/physicalLocation/region/startLine")));
+                        if list_len(out)==50000 {return out;}
+                    }
+                }
+            }
+            if text.ends_with(lower,".json") {
+                if option_unwrap_or(mcp_field(value,"bomFormat"),"")=="CycloneDX" {
+                    for part in mcp_json_items(value,"/components") {
+                        let component=option_unwrap_or(mcp_field(part,"name"),"component");
+                        push(out,mcp_evidence(repo,file,"cyclonedx","sbom",none(),none(),component,text_join(["version",option_unwrap_or(mcp_field(part,"version"),"unknown")]," "),mcp_source_line(lines,component),none(),none()));
+                        if list_len(out)==50000 {return out;}
+                    }
+                }
+                if let some(spdx)=json.get(value,"spdxVersion") {
+                    for part in mcp_json_items(value,"/packages") {
+                        let package=option_unwrap_or(mcp_field(part,"name"),"package");
+                        push(out,mcp_evidence(repo,file,"spdx","sbom",none(),none(),package,text_join(["version",option_unwrap_or(mcp_field(part,"versionInfo"),"unknown")]," "),mcp_source_line(lines,package),none(),none()));
+                        if list_len(out)==50000 {return out;}
+                    }
+                }
+                if let some(row)=mcp_diagnostic(repo,file,value,1,lines,false) {push(out,row);}
+            }
+        }
+    }
+    let xml=text.ends_with(lower,".xml");
+    let junit=cli_one_of(name,["junit.xml","test-results.xml","tests.xml"]) || (xml && text_contains(raw,"<testsuite"));
+    let cobertura=xml && text_contains(raw,"<coverage");
+    let lcov=text.ends_with(lower,".info");
+    let ownership=name=="codeowners";
+    let stream=text.ends_with(lower,".jsonl") || text_contains(raw,"\"reason\":\"compiler-message\"");
+    let ci=text.starts_with(lower,".github/workflows/") || cli_one_of(name,[".gitlab-ci.yml","jenkinsfile","azure-pipelines.yml"]);
+    if cli_one_of(name,["cargo.lock","package-lock.json","pnpm-lock.yaml","yarn.lock","poetry.lock","go.sum"]) {
+        push(out,mcp_evidence(repo,file,"lockfile","dependency",none(),some("locked"),name,"resolved dependency versions are available in this lockfile",1,none(),none()));
+    }
+    if !junit && !cobertura && !lcov && !ownership && !stream && !ci {return out;}
+    let mut line=0;let mut test_name="test";let mut class_name: option<text> = none();
+    let mut target: option<text> = none();let mut found=0;let mut hits=0;
+    for src in lines {
+        line+=1;
+        if list_len(out)>=50000 {break;}
+        if junit {
+            if let ok(pair)=text.split_once(src,"<testcase") {test_name=option_unwrap_or(mcp_xml_attribute(pair[1],"name"),"test");class_name=mcp_xml_attribute(pair[1],"classname");}
+            for marker in ["<failure","<error","<skipped"] {
+                if let ok(pair)=text.split_once(src,marker) {
+                    let status=if marker=="<failure" {"failed"} else {if marker=="<error" {"error"} else {"skipped"}};
+                    push(out,mcp_evidence(repo,file,"junit","test",some(if marker=="<skipped" {"info"} else {"error"}),some(status),test_name,option_unwrap_or(mcp_xml_attribute(pair[1],"message"),status),line,class_name,none()));
+                    if list_len(out)>=50000 {return out;}
+                }
+            }
+        }
+        if cobertura {
+            if let ok(pair)=text.split_once(src,"<class ") {target=mcp_xml_attribute(pair[1],"filename");}
+            if let ok(pair)=text.split_once(src,"<line ") {
+                let count=option_unwrap_or(text.parse_u64(option_unwrap_or(mcp_xml_attribute(pair[1],"hits"),"")),0);
+                if count==0 {push(out,mcp_evidence(repo,file,"cobertura","coverage",some("info"),some("uncovered"),option_unwrap_or(target,"source"),"line is not covered",line,target,text.parse_u64(option_unwrap_or(mcp_xml_attribute(pair[1],"number"),""))));}
+            }
+        }
+        if lcov {
+            if let some(source)=text.strip_prefix(src,"SF:") {
+                if let some(before)=target {push(out,mcp_evidence(repo,source,"lcov","coverage",none(),none(),before,text_join([int_text(hits),"/",int_text(found)," instrumented lines covered"],""),line-1,some(before),none()));}
+                found=0;hits=0;target=some(source);
+            } else if let some(entry)=text.strip_prefix(src,"DA:") {
+                found+=1;let parts=text_split(entry,",");
+                let at=text.parse_u64(parts[0]);let mut covered=false;
+                if list_len(parts)>1 {covered=option_unwrap_or(text.parse_u64(parts[1]),0)>0;}
+                if covered {hits+=1;} else if found<=5000 {push(out,mcp_evidence(repo,file,"lcov","coverage",some("info"),some("uncovered"),option_unwrap_or(target,"source"),"line is not covered",line,target,at));}
+            }
+        }
+        if ownership {
+            let trim=text.trim(src);
+            if trim!="" && !text.starts_with(trim,"#") {
+                let mut parts=list<text>();for s in text.split_delimiters(trim,"") {if text.trim(s)!="" {push(parts,s);}}
+                let mut owners=list<text>();let mut n=1;while n<list_len(parts) {push(owners,parts[n]);n+=1;}
+                push(out,mcp_evidence(repo,file,"codeowners","ownership",none(),none(),parts[0],text_join(owners," "),line,some(parts[0]),none()));
+            }
+        }
+        if stream && line<=50000 {if let ok(value)=json.parse(src) {if let some(row)=mcp_diagnostic(repo,file,value,line,lines,true) {push(out,row);}}}
+        if ci {if let some(job)=text.strip_suffix(text.trim(src),":") {if !text_contains(job," ") && !cli_one_of(job,["jobs","steps","on","env"]) {push(out,mcp_evidence(repo,file,"ci","ci",none(),none(),job,"declared CI job or stage",line,none(),none()));}}}
+    }
+    return out;
+}

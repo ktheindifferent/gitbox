@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std json;
+use std task;
+use std fs;
+use std text;
+
+json struct McpTextItem(text type,text text);
+json struct McpToolSuccess(list<McpTextItem> content,json.Value structuredContent,bool isError);
+json struct McpToolError(list<McpTextItem> content,bool isError);
+json struct McpListed(text name,text path,list<text> tags,json.Value retrieval_weight,option<int> indexed_files,option<int> indexed_chunks,option<int> indexed_symbols,option<int> budget_limited_files);
+json struct McpListing(path root,bool indexed,list<McpListed> repositories,option<json.Value> index);
+
+fn mcp_success(text message,json.Value value) -> result<json.Value> {
+    return json.value(McpToolSuccess([McpTextItem("text",message)],value,false));
+}
+fn mcp_required_text(json.Value args,text key) -> result<text> {
+    if let some(raw)=json.get(args,key) {if let some(value)=json.text(raw) {if text.trim(value)!="" {return ok(value);}}}
+    return err(text_join([key,"must be a non-empty string"]," "));
+}
+fn mcp_optional_text(json.Value args,text key) -> result<option<text>> {
+    if let some(raw)=json.get(args,key) {
+        if json.is_null(raw) {return ok(none());}
+        if let some(value)=json.text(raw) {if text.trim(value)!="" {return ok(some(value));}}
+        return err(text_join([key,"must be a non-empty string when supplied"]," "));
+    }
+    return ok(none());
+}
+fn mcp_optional_int(json.Value args,text key) -> result<option<int>> {
+    if let some(raw)=json.get(args,key) {
+        if json.is_null(raw) {return ok(none());}
+        if let some(value)=json.int(raw) {return ok(some(value));}
+        return err(text_join([key,"must be a non-negative integer"]," "));
+    }
+    return ok(none());
+}
+fn mcp_repo(McpWorkspace ws,text name) -> result<McpRepository> {
+    let mut available=list<text>();
+    for repo in ws.repositories {
+        if repo.name==name {return ok(repo);}
+        if list_len(available)<20 {push(available,repo.name);}
+    }
+    return err(text_join(["unknown repository ",text.debug_literal(name),"; available repositories: ",text_join(available,", ")],""));
+}
+fn mcp_argument_keys(json.Value args,list<text> allowed) -> result<unit> {
+    if let some(keys)=json.keys(args) {
+        for key in keys {if !cli_one_of(key,allowed) {return err(text_join(["unknown tool argument",text.debug_literal(key)]," "));}}
+        return ok(());
+    }
+    return err("tool arguments must be a JSON object");
+}
+fn mcp_list_repos(McpWorkspace ws,json.Value args,McpRetrievalState state) -> result<json.Value> {
+    mcp_argument_keys(args,list<text>())?;
+    let mut rows=list<McpListed>();
+    let cached=task.cache_peek(state.global,"index");
+    let mut summary: option<json.Value> = none();
+    if let some(index)=cached {summary=some(mcp_index_summary(index.stats)?);}
+    let indexed=if let some(report)=summary {true} else {false};
+    let qualifier=if indexed {" (indexed):"} else {" (index builds on first search):"};
+    let mut lines=[text_join([int_text(list_len(ws.repositories))," Git repositories under ",fs.display(ws.root),qualifier],"")];
+    for repo in ws.repositories {
+        let mut row=McpListed(repo.name,repo.relative_root,repo.tags,repo.weight,none(),none(),none(),none());
+        let mut columns=[repo.relative_root];
+        if let some(index)=cached {
+            let mut files=0;let mut chunks=0;let mut symbols=0;let mut budget=0;
+            for file in index.files {if file.repository==repo.name {
+                files+=1;chunks+=list_len(file.chunks);symbols+=list_len(file.symbols);if file.limited {budget+=1;}
+            }}
+            row.indexed_files=some(files);row.indexed_chunks=some(chunks);row.indexed_symbols=some(symbols);row.budget_limited_files=some(budget);
+            push(columns,text_join([int_text(files)," files"],""));push(columns,text_join([int_text(chunks)," chunks"],""));
+            push(columns,text_join([int_text(symbols)," symbols"],""));push(columns,text_join([int_text(budget)," budget-limited"],""));
+        }
+        push(rows,row);
+        push(lines,text_join(["- ",repo.name," (",text_join(columns,", "),")"],""));
+    }
+    return mcp_success(text_join(lines,"\n"),json.value(McpListing(ws.root,indexed,rows,summary))?);
+}
+fn mcp_tools(McpWorkspace ws,text profile) -> result<json.Value> {
+    let mut enabled=list<json.Value>();
+    for tool in mcp_definitions()? {
+        if mcp_profile_allows(profile,mcp_required_text(tool,"name")?) {push(enabled,tool);}
+    }
+    return json.value(enabled);
+}
+fn mcp_call(McpWorkspace ws,text name,json.Value args,McpRetrievalState state) -> result<json.Value> {
+    let mut outcome: result<json.Value> = err("tool arguments must be a JSON object");
+    if let some(keys)=json.keys(args) {
+        if name=="list_repositories" {outcome=mcp_list_repos(ws,args,state);}
+        else if name=="diagnostics" {outcome=mcp_diagnostics(ws,args,state,state.control);}
+        else if name=="refresh_index" {outcome=mcp_refresh_index(ws,args,state,state.control);}
+        else if name=="search_code" {outcome=mcp_search_code(ws,args,state);}
+        else if name=="explain_retrieval" {outcome=mcp_explain(state,args);}
+        else if name=="impact_analysis" {outcome=mcp_impact(ws,args,state);}
+        else if name=="repository_graph" {outcome=mcp_graph_query(ws,args,state);}
+        else if name=="trace_dependency" {outcome=mcp_trace_dependency(ws,args,state);}
+        else if name=="find_contract_consumers" {outcome=mcp_contract_consumers(ws,args,state);}
+        else if name=="list_files" {outcome=mcp_list_files(ws,args);}
+        else if name=="semantic_index" {outcome=mcp_select_exact(ws,state,args);}
+        else if name=="engineering_artifacts" {outcome=mcp_select_engineering(ws,state,args);}
+        else if name=="observability" {outcome=mcp_observability(ws,args,state);}
+        else if name=="find_symbol" {outcome=mcp_find_symbol(ws,args,state);}
+        else if name=="find_references" {outcome=mcp_find_references(ws,args,state);}
+        else if name=="syntax_graph" {outcome=mcp_syntax_search(ws,args,state,false);}
+        else if name=="find_implementations" {outcome=mcp_syntax_search(ws,args,state,true);}
+        else if name=="search_code_at_ref" {outcome=mcp_search_at_ref(ws,args);}
+        else if name=="git_history" {outcome=mcp_git_history(ws,args);}
+        else if name=="remember_project_fact" {outcome=mcp_remember(ws,args);}
+        else if name=="forget_project_fact" {outcome=mcp_forget(ws,args);}
+        else if name=="list_project_memory" {outcome=mcp_memory_list(ws,args);}
+        else if name=="git_show" {outcome=mcp_git_show(ws,args);}
+        else if name=="git_blame" {outcome=mcp_git_blame(ws,args);}
+        else if name=="git_diff" {outcome=mcp_git_diff(ws,args);}
+        else if name=="search_history" {outcome=mcp_search_history(ws,args);}
+        else if name=="git_status" {outcome=mcp_git_status(ws,args);}
+        else if name=="get_repository_map" {outcome=mcp_repository_map(ws,args);}
+        else if name=="get_context" {outcome=mcp_get_context(ws,args,state);}
+        else if name=="lifecycle_context" {outcome=mcp_lifecycle_context(ws,args,state);}
+        else if name=="context_status" {outcome=mcp_context_status(ws,args);}
+        else if name=="close_context" {outcome=mcp_close_context(ws,args);}
+        else if name=="changed_symbols" {outcome=mcp_changed_symbols(ws,args);}
+        else if name=="compare_refs" {outcome=mcp_compare_refs(ws,args);}
+        else if name=="repository_ownership" {outcome=mcp_repository_ownership(ws,args);}
+        else if name=="cochange_analysis" {outcome=mcp_cochange_analysis(ws,args);}
+        else if name=="recommend_tests" {outcome=mcp_recommend_tests(ws,args);}
+        else if name=="version_impact" {outcome=mcp_version_impact(ws,args,state);}
+        else if name=="change_context" {outcome=mcp_change_context(ws,args,state);}
+        else if name=="repository_versions" {outcome=mcp_repository_versions(ws,args);}
+        else if name=="read_file" {outcome=mcp_read_file(ws,args);}
+        else {return err(text_join(["Unknown tool:",name]," "));}
+    }
+    match outcome {
+        ok(value) {return ok(value);}
+        err(message) {return json.value(McpToolError([McpTextItem("text",message)],true));}
+    }
+}

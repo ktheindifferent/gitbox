@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std io;
+use std fs;
+use std env;
+use std git;
+use std lfs;
+use std json;
+use std text;
+
+struct SyncOptions(path root, bool dry_run, bool archive, bool parquet, bool compress, bool documents, bool binaries, bool shard, ResearchPolicy research, text backup, bool prune, bool confirm, bool lfs, bool cleanup);
+fn backup_target(text template, text name) -> text {
+    let parts=text_split(name,"/");
+    let mut owners=list<text>();
+    let mut i=0;
+    while i+1<list_len(parts) {push(owners,parts[i]);i=i+1;}
+    let full=text_join(text_split(template,"{full_name}"),name);
+    let owner=text_join(text_split(full,"{owner}"),text_join(owners,"/"));
+    return text_join(text_split(owner,"{repo}"),parts[i]);
+}
+fn checkout_target(path root,text name) -> result<path> {
+    let parts=text_split(name,"/");
+    if !valid_relative(name) || text.ascii_lower(parts[0])==".gitbox" {return err("invalid repository path");}
+    for part in parts {if text.ascii_lower(part)==".git" {return err("reserved Git directory in repository path");}}
+    return fs.checked_join(root,name);
+}
+fn checkout_progress(Forge forge,ListedRepo row,path target,text state,text message) -> result<int> {
+    let location=fs.display(target);
+    if forge.output_json {return sync_event(forge,"repo",row.full_name,state,location,message);}
+    let name=row.full_name;
+    if state=="would_clone" {io.write_line(text_join(["clone",row.preferred_url,location]," "))?;}
+    else if state=="would_sync" {io.write_line(text_join(["sync",location]," "))?;}
+    else if state=="would_lfs_pull" {io.write_line(text_join(["lfs pull",location]," "))?;}
+    else if state=="lfs_pulling" {io.write_line(text_join(["lfs pull",name]," "))?;}
+    else if state=="backing_up" || state=="would_backup" {io.write_line(text_join(["backup",name]," "))?;}
+    else if state=="cloning" {io.write_line(text_join(["clone",name]," "))?;}
+    else if state=="fetching" {io.write_line(text_join(["fetch",name]," "))?;}
+    else if state=="fast_forwarding" {io.write_line(text_join(["fast-forward",name]," "))?;}
+    else if state=="up_to_date" {io.write_line(text_join(["ok",name]," "))?;}
+    else if state=="skipped" {io.write_line(text_join(["skip",name,"because",message]," "))?;}
+    return ok(0);
+}
+fn checkout_result(Forge forge,ListedRepo row,path target,text status) -> result<int> {
+    if status=="cloned" || status=="pulled" || status=="up_to_date" {return checkout_progress(forge,row,target,status,"");}
+    let mut reason=status;
+    if status=="dirty" {reason="uncommitted changes";}
+    else if status=="detached" {reason="HEAD is detached";}
+    else if text.starts_with(status,"ahead ") {reason=text_join(["local branch is ahead of",text.strip_edges(status,"ahead ","")?]," ");}
+    else if text.starts_with(status,"diverged ") {reason=text_join(["local branch diverged from",text.strip_edges(status,"diverged ","")?]," ");}
+    else if text.starts_with(status,"no_upstream ") {reason=text_join([text.strip_edges(status,"no_upstream ","")?,"has no upstream"]," ");}
+    return checkout_progress(forge,row,target,"skipped",reason);
+}
+fn lfs_step(Forge forge,ListedRepo row,path target,text phase,option<git.HttpsCredentials> credentials) -> result<text> {
+    let remote=row.preferred_url;
+    if text.starts_with(remote,"https://") || text.starts_with(remote,"http://") {
+        match credentials {
+            some(pair) {return lfs.checkout_step_https(sdk_path(),target,phase,remote,pair);}
+            none() {return lfs.checkout_step(sdk_path(),target,phase,if forge.scope=="account" {""} else {remote});}
+        }
+    }
+    if forge.scope!="account" {return err("external LFS checkouts require an HTTP(S) clone URL");}
+    return lfs.checkout_step_ssh(sdk_path(),target,phase,remote);
+}
+fn fetch_checkout(Forge forge,git.Repository repo,text remote,option<git.HttpsCredentials> credentials,bool exporting) -> result<git.FetchedUpdate> {
+    match credentials {
+        some(pair) {return git.fetch_update_https(repo,remote,pair);}
+        none() {
+            if forge.scope=="account" {
+                if let some(identity)=env.path("RUSTV_SSH_IDENTITY_FILE") {return git.fetch_update_at(repo,remote);}
+                return git.fetch_update(repo);
+            }
+            return git.fetch_external(sdk_path(),repo,remote,exporting,forge.output_json);
+        }
+    }
+}
+fn sync_checkout(Forge forge, ListedRepo row, SyncOptions options,option<git.HttpsCredentials> credentials) -> result<text> {
+    let target=checkout_target(options.root,row.full_name)?;
+    let exists=fs.exists(target)?;
+    let remote=row.preferred_url;
+    if remote=="" {return err("missing clone URL in API response");}
+    if exists {
+        let dot_git=fs.checked_join(target,".git")?;
+        if !fs.exists(dot_git)? {
+            let message=text_join([fs.display(target),"is not a git repository"]," ");
+            let event=checkout_progress(forge,row,target,"skipped",message)?;
+            return ok("skipped");
+        }
+    }
+    if options.dry_run {
+        let state=if exists {"would_sync"} else {"would_clone"};
+        let event=checkout_progress(forge,row,target,state,"")?;
+        if !exists && options.lfs {let hydration=checkout_progress(forge,row,target,"would_lfs_pull","")?;}
+        if !exists && options.backup!="" {let backup=checkout_progress(forge,row,target,"would_backup","")?;}
+        return ok(state);
+    }
+    let mut status="cloned";
+    if exists {
+        let sha256=forge.scope!="account" && git.sha256_checkout(target)?;
+        if sha256 && (options.archive || options.parquet) {return err("the repository uses Git SHA-256 object IDs, which the current archive/parquet exporter does not support");}
+        if options.lfs || sha256 {
+            status=lfs_step(forge,row,target,"check",credentials)?;
+            if status=="ready" {
+                let event=checkout_progress(forge,row,target,"fetching","")?;
+                status=lfs_step(forge,row,target,"fetch",credentials)?;
+                if text.starts_with(status,"behind ") {
+                    let advancing=checkout_progress(forge,row,target,"fast_forwarding","")?;
+                    status=lfs_step(forge,row,target,status,credentials)?;
+                }
+            }
+        } else {
+            let repo=git.open(target)?;
+            let unrestricted=forge.scope=="account" && forge.git_credential_origin=="" && env.path("RUSTV_SSH_IDENTITY_FILE")==none();
+            let expected=if unrestricted {""} else {remote};
+            status=git.update_status(repo,expected)?;
+            if status=="ready" {
+                let event=checkout_progress(forge,row,target,"fetching","")?;
+                let fetched=fetch_checkout(forge,repo,remote,credentials,options.archive || options.parquet)?;
+                status=fetched.status;
+                if status=="behind" {
+                    let advancing=checkout_progress(forge,row,target,"fast_forwarding","")?;
+                    status=git.apply_update(fetched)?;
+                }
+            }
+        }
+    } else {
+        let colon=text_split(remote,":");
+        let scp=list_len(colon)==2 && text_contains(colon[0],"@") && !text_contains(colon[0],"/");
+        if !(text.starts_with(remote,"https://") || text.starts_with(remote,"http://") || text.starts_with(remote,"ssh://") || scp) {
+            return err("forge returned an unsupported clone transport");
+        }
+        let event=checkout_progress(forge,row,target,"cloning","")?;
+        match credentials {
+            some(pair) {let cloned=git.clone_https(remote,target,pair)?;}
+            none() {
+                if forge.scope=="account" {let cloned=git.clone(remote,target)?;}
+                else {let cloned=git.clone_external(sdk_path(),remote,target,options.archive || options.parquet,forge.output_json)?;}
+            }
+        }
+    }
+    let complete=checkout_result(forge,row,target,status)?;
+    if status=="origin_mismatch" {return ok(status);}
+    if options.lfs {
+        let event=checkout_progress(forge,row,target,"lfs_pulling","")?;
+        let hydrated=lfs_step(forge,row,target,"pull",credentials)?;
+        if hydrated!="lfs_pulled" {return err(text_join(["LFS pull did not complete",hydrated],": "));}
+        let done=checkout_progress(forge,row,target,"lfs_pulled","")?;
+    }
+    if options.backup!="" {
+        let event=checkout_progress(forge,row,target,"backing_up","")?;
+        let mirrored=git.mirror(git.open(target)?,backup_target(options.backup,row.full_name))?;
+        let done=checkout_progress(forge,row,target,"backed_up","")?;
+    }
+    return ok(status);
+}
+struct SyncPlan(SyncOptions options, list<Forge> sources, text scope, text owner);
+fn sync_plan(list<path> arguments) -> result<SyncPlan> {
+    if list_len(arguments) < 2 {return err("sync requires a target directory");}
+    let mut options = SyncOptions(arguments[1],false,false,false,false,false,false,false,ResearchPolicy(0,false),"",false,false,false,false);
+    let mut args = [arguments[0]];
+    let mut i = 2;
+    let mut scope="account";
+    let mut owner="";
+    if list_len(arguments)>2 && path_text(arguments[2])?=="--external" {
+        if list_len(arguments)<6 {return err("expected sync PROVIDER --external --all|--owner NAME SITE DIRECTORY");}
+        let provider=path_text(arguments[1])?;
+        let selection=path_text(arguments[3])?;
+        i=4;
+        if selection=="--all" {scope="all";}
+        else if selection=="--owner" {
+            if list_len(arguments)<7 {return err("missing external owner, site or destination");}
+            owner=path_text(arguments[i])?;i=i+1;scope="organization";
+            if owner=="" {return err("empty repository owner");}
+        } else {return err("expected --all or --owner NAME");}
+        let base=public_base(provider,path_text(arguments[i])?)?;
+        options.root=arguments[i+1];i=i+2;
+        args=[arguments[0],path("--no-default-config"),path("--provider"),path(provider),path("--api-url"),path(base),path("--https")];
+    }
+    let mut export_options=false;
+    while i < list_len(arguments) {
+        let arg = path_text(arguments[i])?;
+        let prior=list_len(args);
+        if scope!="account" && (arg=="--config" || arg=="--api-url" || arg=="--provider" || arg=="--token-command" || arg=="--git-credential-origin") {return err("external source is already configured");}
+        if arg == "--dry-run" {options.dry_run = true;}
+        else if arg == "--archive" {options.archive = true;}
+        else if arg == "--extract-documents" {options.documents=true;}
+        else if arg == "--parquet" {options.parquet = true;}
+        else if arg=="--delete-after-export" {options.cleanup=true;}
+        else if arg=="--lfs" {options.lfs=true;}
+        else if arg=="--prune-local" {options.prune=true;}
+        else if arg=="--confirm-prune" {options.confirm=true;}
+        else if arg=="--backup-remote-template" {
+            i=i+1;if i>=list_len(arguments) {return err("missing backup remote template");}
+            options.backup=path_text(arguments[i])?;
+            if options.backup=="" {return err("empty backup remote template");}
+        }
+        else if arg=="--filter-dangerous-repos" {let mut policy=options.research;policy.dangerous=true;options.research=policy;}
+        else if arg=="--skip-bytes-less-than" {
+            i=i+1;if i>=list_len(arguments) {return err("missing retained byte minimum");}
+            let mut policy=options.research;policy.minimum=parse_int(path_text(arguments[i])?)?;options.research=policy;
+        }
+        else if arg == "--extract-binaries" {options.binaries=true;}
+        else if arg == "--parquet-shard" {options.shard = true;}
+        else if arg == "--compress" {options.compress = true;}
+        else {
+            push(args,arguments[i]);
+            if cli_value_option(arg) {
+                i += 1;
+                push(args,cli_required_value(arguments,i,arg)?);
+            }
+        }
+        if list_len(args)==prior && arg!="--dry-run" && arg!="--prune-local" && arg!="--confirm-prune" {export_options=true;}
+        i = i + 1;
+    }
+    if options.cleanup && (options.lfs || !options.archive && !options.parquet) {return err("--delete-after-export requires an export and cannot be combined with LFS");}
+    if options.compress && !options.archive && !options.parquet {return err("--compress requires --archive or --parquet");}
+    if options.confirm && !options.prune {return err("--confirm-prune requires --prune-local");}
+    if (options.research.minimum>0 || options.research.dangerous) && !options.parquet {return err("research filtering requires --parquet");}
+    if options.binaries && !options.parquet {return err("--extract-binaries requires --parquet");}
+    if options.shard && !options.parquet {return err("--parquet-shard requires --parquet");}
+    if options.documents && !options.parquet {return err("--extract-documents requires --parquet");}
+    let sources = account_sources(args,export_options)?;
+    return ok(SyncPlan(options,sources,scope,owner));
+}
+fn sync_account(list<path> arguments) -> result<int> {
+    let plan=sync_plan(arguments)?;
+    let options=plan.options;
+    let mut summary=SyncSummary("summary",0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0);
+    let mut output_json=false;
+    for source in plan.sources {
+        let mut forge=source;
+        forge.scope=plan.scope;forge.owner=plan.owner;
+        output_json=forge.output_json;
+        let mut selected=options;
+        if forge.configured {
+            selected.root=fs.checked_join(options.root,forge.source_name)?;
+            selected.archive=forge.archive; selected.parquet=forge.parquet;
+            selected.cleanup=forge.cleanup;selected.lfs=forge.lfs;selected.backup=forge.backup;selected.research=forge.research;selected.binaries=forge.binaries; selected.shard=forge.shard; selected.compress=forge.compress; selected.documents=forge.documents;
+        }
+        summary=sync_source(forge,selected,summary)?;
+    }
+    if summary.failed==0 && !options.dry_run {
+        if let err(reason)=mcp_post_sync_index(options.root) {stderr(text_join(["[gitbox-mcp] warning: post-sync index refresh failed: ",reason],""));}
+    }
+    let printed=print_summary(summary,output_json)?;
+    if summary.failed>0 {return err(text_join([int_text(summary.failed),"repository sync/export/cleanup operation(s) failed"]," "));}
+    return ok(0);
+}
+fn sync_source(Forge forge, SyncOptions options, SyncSummary previous) -> result<SyncSummary> {
+    let mut summary=previous;
+    if forge.output_json {let event=sync_event(forge,"source","","","","")?;}
+    else {io.write_line(text_join(["source",forge.source_name]," "))?;}
+    let mut credentials=none();
+    if forge.git_credential_origin!="" && !options.dry_run {
+        if forge.scope!="account" {return err("Git credentials require account scope");}
+        let mut config=forge.credential_config;
+        if fs.display(config)=="" {config=config_path()?;}
+        let dir=vault_directory(config);
+        let prefix=forge.git_credential_origin;
+        let user=required_secret(dir,text_join([prefix,".username"],""))?;
+        let password=required_secret(dir,text_join([prefix,".password"],""))?;
+        credentials=some(git.https_credentials(prefix,user,password)?);
+    }
+    let discovered=discover_account(forge,true)?;
+    let mut excluded=discovered.excluded;
+    let mut remote_names=discovered.names;
+    if (options.parquet || options.prune) && forge.provider=="gitlab" && !forge.archived {
+        let loose=fs.checked_join(options.root,".gitbox/parquet")?;
+        let packed=fs.checked_join(options.root,".gitbox/parquet-shards")?;
+        if options.prune || fs.exists(loose)? || fs.exists(packed)? {
+            let mut archived=forge;archived.only_archived=true;
+            let old=discover_account(archived,true)?;
+            for name in map_iter_keys(old.names) {put(remote_names,name,true);}
+            let mut known=map<text,bool>();
+            for row in discovered.rows {put(known,row.full_name,true);}
+            for item in excluded {put(known, item.row.full_name, true);}
+            for item in old.excluded {
+                if !map_contains(known, item.row.full_name) {
+                    push(excluded, item);
+                    put(known, item.row.full_name, true);
+                }
+            }
+        }
+    }
+    if discovered.total==0 {
+        if forge.output_json {let event=sync_event(forge,"source_empty","","","","No repositories found.")?;}
+        else {io.write_line("No repositories found.")?;}
+    }
+    let mut dataset_lock=none();
+    let mut legacy_lock=none();
+    if (options.parquet || options.archive) && !options.dry_run {
+        let directory=fs.checked_join(options.root,".gitbox")?;
+        let made=fs.create_dirs(directory)?;
+        let legacy=fs.join(directory,".rustv-dataset.lock");
+        if env.os()=="linux" {
+            dataset_lock=some(fs.lock_dir(directory)?);
+            if fs.exists(legacy)? {legacy_lock=some(fs.lock(legacy)?);}
+        } else {dataset_lock=some(fs.lock(legacy)?);}
+    }
+    let mut index=prepare_shards(forge,options,excluded)?;
+    summary.parquet_shards_written=summary.parquet_shards_written+index.shards_written;
+    summary.parquet_rows_superseded=summary.parquet_rows_superseded+index.rows_superseded;
+    summary.parquet_parts_rewritten=summary.parquet_parts_rewritten+index.parts_rewritten;
+    let mut start=0;
+    while start<list_len(discovered.rows) {
+        let mut end=start+8;
+        if end>list_len(discovered.rows) {end=list_len(discovered.rows);}
+        let batch=resume_batch(forge,options,index,discovered,start,end)?;
+        start=end;
+        summary.skipped=summary.skipped+batch.skipped;
+        let mut retirements = list<PendingRetirement>();
+        for pending in batch.normal {
+            let row=pending.row;
+            let repo_path=fs.join(options.root,row.full_name);
+            if pending.fallback!="" {
+                let message=text_join([pending.fallback,"; syncing normally"],"");
+                if forge.output_json {let event=sync_event(forge,"repo",row.full_name,"resume_fallback",fs.display(repo_path),message)?;}
+                else {stderr(text_join(["resume ",row.full_name,": ",message],""));}
+            }
+            let mut status="";
+            match sync_checkout(forge,row,options,credentials) {
+                ok(value) {status=value;}
+                err(reason) {
+                    summary.failed=summary.failed+1;
+                    if forge.output_json {let event=sync_event(forge,"repo",row.full_name,"failed",fs.display(repo_path),reason)?;}
+                    else {stderr(text_join([row.full_name,reason],": "));}
+                    continue;
+                }
+            }
+            if status=="cloned" {summary.cloned=summary.cloned+1;}
+            else if status=="pulled" {summary.pulled=summary.pulled+1;}
+            else if status=="up_to_date" {summary.up_to_date=summary.up_to_date+1;}
+            else {
+                summary.skipped=summary.skipped+1;
+                if status!="would_sync" && status!="would_clone" {continue;}
+            }
+            let failed_before_exports = summary.failed;
+            let mut deferred: option<ReceiptUpdate> = none();
+            for kind in ["archive","parquet"] {
+                if (kind=="archive" && !options.archive) || (kind=="parquet" && !options.parquet) {continue;}
+                let mut export_path=fs.display(export_file(options.root,row.full_name,kind)?);
+                if options.dry_run {
+                    let event=report_export(forge,kind,row.full_name,"would_write",export_path,"")?;
+                    continue;
+                }
+                let mut event_status="unchanged";
+                let mut message="";
+                match map_get(discovered.metadata,row.full_name) {
+                    some(raw) {
+                        match publish_export(forge,row,raw,repo_path,options,kind,index) {
+                            ok(result) {
+                                event_status=result.status;
+                                export_path=fs.display(result.output);
+                                message=result.message;
+                                if result.status=="written" {
+                                    if kind=="archive" {summary.archives_written=summary.archives_written+1;} else {summary.parquet_written=summary.parquet_written+1;}
+                                } else if result.status=="filtered" || result.status=="filtered_unchanged" {
+                                    summary.parquet_filtered += 1;
+                                    deferred = result.pending;
+                                }
+                            }
+                            err(reason) {event_status="failed";message=reason;summary.export_failed=summary.export_failed+1;summary.failed=summary.failed+1;}
+                        }
+                    }
+                    none() {return err("missing repository metadata");}
+                }
+                if event_status=="failed" && !forge.output_json {stderr(text_join([row.full_name,message],": "));}
+                else {let event=report_export(forge,kind,row.full_name,event_status,export_path,message)?;}
+            }
+            let ready = failed_before_exports==summary.failed;
+            if let some(update) = deferred {
+                push(retirements, PendingRetirement(row, update, ready));
+                if options.cleanup {
+                    let event = report_cleanup(forge, options, row, "pending",
+                        "waiting for the older active Parquet shard row to be durably retired")?;
+                }
+            } else if options.cleanup {
+                if ready {
+                    let raw = option_ok_or(map_get(discovered.metadata, row.full_name), "missing repository metadata")?;
+                    summary = cleanup_after_exports(forge, options, index, row, raw, status=="would_sync", summary)?;
+                } else {
+                    let event = report_cleanup(forge, options, row, "retained",
+                        "one or more requested exports were not verified")?;
+                }
+            }
+        }
+        if list_len(retirements)>0 {
+            let finished = finish_retirements(forge, options, index, summary, retirements, discovered.metadata)?;
+            index = finished.state;
+            summary = finished.summary;
+        }
+    }
+    if options.prune && map_len(remote_names)>0 && previous.failed==summary.failed {
+        let candidates=prune_local(forge,options,remote_names)?;
+        summary.skipped=summary.skipped+candidates;
+    }
+    if options.shard && previous.failed==summary.failed {summary=finish_shards(forge,options,summary)?;}
+    return ok(summary);
+}

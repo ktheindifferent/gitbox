@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std text;
+use std json;
+
+json struct McpEdge(text from_repository,option<text> to_repository,text dependency,text kind,text path,int line);
+struct McpDependencyGraph(map<text,list<text>> packages,list<McpEdge> edges,list<McpContract> contracts);
+json struct McpGraphResult(option<text> repository,bool include_external,map<text,list<text>> packages,list<McpEdge> edges,list<McpContract> contracts,bool truncated);
+json struct McpTraceEdge(int depth,McpEdge edge);
+json struct McpTraceResultGraph(text repository,option<text> dependency,text direction,int depth,list<text> repositories,list<McpTraceEdge> edges,bool truncated);
+json struct McpConsumer(text repository,text path,int start_line,int end_line,f64 score,text content,text resource_uri);
+json struct McpConsumers(text contract,option<text> repository,list<McpContract> definitions,list<McpConsumer> consumers);
+json struct McpGraphResourceLink(text type,text uri,text name,text title,text description,text mimeType);
+json struct McpGraphResources(list<json.Value> content,json.Value structuredContent,bool isError);
+
+fn mcp_graph_identity(text raw) -> text {
+    let mut v=text.trim(raw);while text.ends_with(v,".git") {v=option_unwrap_or(text.strip_suffix(v,".git"),v);}
+    return text.ascii_lower(text_join(text_split(text.last_segment(v,"/"),"_"),"-"));
+}
+fn mcp_graph_target(text name,map<text,text> ids) -> option<text> {
+    let direct=mcp_graph_identity(name);
+    if let some(target)=map_get(ids,direct) {return some(target);}
+    let parts=text.split_delimiters(name,"/.:");let mut i=list_len(parts);
+    while i>0 {
+        i-=1;let part=parts[i];
+        if cli_one_of(part,["/",".",":","com","org",""]) {continue;}
+        if let some(value)=map_get(ids,mcp_graph_identity(part)) {return some(value);}
+    }
+    return none();
+}
+fn mcp_edge_order(McpEdge edge) -> text {
+    return text_join([edge.from_repository,option_unwrap_or(edge.to_repository,""),edge.dependency,edge.path,mcp_pad(int_text(edge.line),20,true)],"\t");
+}
+fn mcp_contract_order(McpContract contract) -> text {return text_join([contract.repository,contract.name,contract.path,mcp_pad(int_text(contract.line),20,true)],"\t");}
+fn mcp_dependency_graph(McpWorkspace ws,list<McpIndexedFile> files) -> McpDependencyGraph {
+    let mut packages=map<text,list<text>>();let mut ids=map<text,text>();
+    for repo in ws.repositories {
+        let mut names=map<text,bool>();put(names,repo.name,true);put(names,text.last_segment(repo.name,"/"),true);
+        for file in files {if file.repository==repo.name {for name in file.packages {put(names,name,true);}}}
+        let exported=map_keys(names);
+        for name in exported {put(ids,mcp_graph_identity(name),repo.name);}
+        put(packages,repo.name,exported);
+    }
+    let mut edge_map=map<text,McpEdge>();let mut contract_map=map<text,McpContract>();
+    for file in files {
+        for dep in file.dependencies {
+            let mut target=mcp_graph_target(dep.name,ids);
+            if target==some(file.repository) {target=none();}
+            let edge=McpEdge(file.repository,target,dep.name,dep.kind,file.path,dep.line);put(edge_map,mcp_edge_order(edge),edge);
+        }
+        for def in file.contracts {put(contract_map,mcp_contract_order(def),def);}
+    }
+    let mut edges=list<McpEdge>();let mut contracts=list<McpContract>();
+    for key in map_keys(edge_map) {if let some(edge)=map_take(edge_map,key) {push(edges,edge);}}
+    for key in map_keys(contract_map) {if let some(def)=map_take(contract_map,key) {push(contracts,def);}}
+    return McpDependencyGraph(packages,edges,contracts);
+}
+fn mcp_graph_query(McpWorkspace ws,json.Value args,McpRetrievalState state) -> result<json.Value> {
+    mcp_argument_keys(args,["repository","include_external","limit"])?;
+    let selected=mcp_optional_text(args,"repository")?;
+    if let some(name)=selected {let validated=mcp_repo(ws,name)?;}
+    let mut external=false;
+    if let some(value)=json.get(args,"include_external") {
+        if !json.is_null(value) {
+            if let some(flag)=json.bool(value) {external=flag;} else {return err("include_external must be a boolean");}
+        }
+    }
+    let limit=mcp_symbol_limit(args,200,1000)?;
+    let index=mcp_global_index(ws,state)?;let graph=mcp_dependency_graph(ws,index.files);
+    let mut rows=list<McpEdge>();let mut contracts=list<McpContract>();let mut lines=list<text>();
+    for edge in graph.edges {
+        if !external && edge.to_repository==none() {continue;}
+        if let some(name)=selected {if edge.from_repository!=name && edge.to_repository!=some(name) {continue;}}
+        push(rows,edge);push(lines,text_join([edge.from_repository," -> ",option_unwrap_or(edge.to_repository,"external/unresolved")," via ",edge.dependency," [",edge.kind,"] at ",edge.path,":",int_text(edge.line)],""));
+        if list_len(rows)==limit {break;}
+    }
+    for item in graph.contracts {if selected==none() || selected==some(item.repository) {push(contracts,item);if list_len(contracts)==limit {break;}}}
+    let report=McpGraphResult(selected,external,graph.packages,rows,contracts,list_len(rows)==limit || list_len(contracts)==limit);
+    return mcp_success(if list_len(lines)==0 {"No matching dependency edges were inferred from local manifests and imports."} else {text_join(lines,"\n")},json.value(report)?);
+}
+fn mcp_trace_dependency(McpWorkspace ws,json.Value args,McpRetrievalState state) -> result<json.Value> {
+    mcp_argument_keys(args,["repository","dependency","direction","depth","limit"])?;
+    let selected=mcp_required_text(args,"repository")?;let checked=mcp_repo(ws,selected)?;
+    let mut dependency=none();if let some(raw)=mcp_optional_text(args,"dependency")? {dependency=some(text.ascii_lower(raw));}
+    let direction=option_unwrap_or(mcp_optional_text(args,"direction")?,"both");
+    if !cli_one_of(direction,["outbound","inbound","both"]) {return err("direction must be outbound, inbound, or both");}
+    let depth=option_unwrap_or(mcp_optional_int(args,"depth")?,3);if depth<1 || depth>6 {return err("depth must be between 1 and 6");}
+    let limit=mcp_symbol_limit(args,100,500)?;let index=mcp_global_index(ws,state)?;let graph=mcp_dependency_graph(ws,index.files);
+    let mut visited=map<text,bool>();put(visited,selected,true);let mut frontier=visited;
+    let mut trace=list<McpTraceEdge>();let mut lines=list<text>();let mut level=1;
+    while level<=depth {
+        let mut next=map<text,bool>();
+        for edge in graph.edges {
+            if let some(target)=edge.to_repository {
+                if let some(needle)=dependency {if !text_contains(text.ascii_lower(edge.dependency),needle) {continue;}}
+                let outgoing=direction!="inbound" && option_unwrap_or(map_get(frontier,edge.from_repository),false);
+                let incoming=direction!="outbound" && option_unwrap_or(map_get(frontier,target),false);
+                if !incoming && !outgoing {continue;}
+                let other=if outgoing {target} else {edge.from_repository};
+                if let none()=map_get(visited,other) {put(next,other,true);}
+                push(trace,McpTraceEdge(level,edge));push(lines,text_join(["depth ",int_text(level),": ",edge.from_repository," -> ",target," via ",edge.dependency," (",edge.path,":",int_text(edge.line),")"],""));
+                if list_len(trace)==limit {break;}
+            }
+        }
+        if list_len(trace)==limit || map_len(next)==0 {break;}
+        for key in map_iter_keys(next) {put(visited,key,true);}
+        frontier=next;level+=1;
+    }
+    let report=McpTraceResultGraph(selected,dependency,direction,depth,map_keys(visited),trace,list_len(trace)==limit);
+    return mcp_success(if list_len(lines)==0 {text_join(["No resolved ",direction," dependency path was found from ",selected,"."],"")} else {text_join(lines,"\n")},json.value(report)?);
+}
+fn mcp_contract_consumers(McpWorkspace ws,json.Value args,McpRetrievalState state) -> result<json.Value> {
+    mcp_argument_keys(args,["contract","repository","limit"])?;
+    let term=mcp_symbol_query(args,"contract")?;let selected=mcp_optional_text(args,"repository")?;
+    let limit=mcp_symbol_limit(args,20,20)?;let index=mcp_global_index(ws,state)?;let graph=mcp_dependency_graph(ws,index.files);
+    let mut defs=list<McpContract>();let mut defined=map<text,bool>();
+    for item in graph.contracts {
+        if text_contains(text.ascii_lower(item.name),text.ascii_lower(term)) {
+            push(defs,item);put(defined,text_join([item.repository,item.path],"\t"),true);if list_len(defs)==100 {break;}
+        }
+    }
+    let result=mcp_rank(ws,index.files,term,selected,list<text>(),"hybrid",limit)?;
+    let hits=mcp_show_ranks(ws,result.hits,1.0f64);
+    let mut consumers=list<McpConsumer>();
+    for hit in hits {
+        if let none()=map_get(defined,text_join([hit.repository,hit.path],"\t")) {
+            push(consumers,McpConsumer(hit.repository,hit.path,hit.start_line,hit.end_line,mcp_round_score(hit.score),hit.content,mcp_file_uri(hit.repository,hit.path)));
+        }
+    }
+    let report=McpConsumers(term,selected,defs,consumers);
+    let message=text_join(["Found ",int_text(list_len(defs))," definitions and ",int_text(list_len(consumers))," likely consumers for contract ",text.debug_literal(term),"."],"");
+    let mut content=[json.value(McpTextItem("text",message))?];
+    let mut seen=map<text,bool>();
+    for hit in hits {
+        let uri=mcp_file_uri(hit.repository,hit.path);
+        if let some(known)=map_get(seen,uri) {continue;}
+        put(seen,uri,true);let name=text_join([hit.repository,"/",hit.path],"");
+        push(content,json.value(McpGraphResourceLink("resource_link",uri,name,name,"Bounded local source evidence from Gitbox",mcp_file_mime(hit.path)))?);
+        if list_len(content)==21 {break;}
+    }
+    return json.value(McpGraphResources(content,json.value(report)?,false));
+}

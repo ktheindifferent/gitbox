@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std io;
+use std fs;
+use std encoding;
+use std json;
+use std process;
+use std text;
+use std toml;
+
+fn mcp_check_reply(process.Duplex child,text request) -> result<json.Value> {
+    let wrote=process.pipe_write(child,request)?;
+    if let some(line)=process.pipe_read(child)? {return json.parse(line);}
+    return err("Gitbox MCP server closed before completing its handshake");
+}
+fn mcp_result_has(json.Value response,text field,text key,text needed) -> bool {
+    if let some(result_data)=json.get(response,"result") {
+        if let some(items)=json.get(result_data,field) {
+            if let ok(values)=json.array(items) {
+                for value in values {
+                    if option_unwrap_or(mcp_field(value,key),"")==needed {return true;}
+                }
+            }
+        }
+    }
+    return false;
+}
+fn mcp_smoke_exchange(process.Duplex child,text profile) -> result<unit> {
+    let init=mcp_check_reply(child,"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"gitbox-self-check\",\"version\":\"0.1.0\"}}}")?;
+    let result_data=option_unwrap_or(json.get(init,"result"),json.parse("null")?);
+    let info=option_unwrap_or(json.get(result_data,"serverInfo"),json.parse("null")?);
+    let caps=option_unwrap_or(json.get(result_data,"capabilities"),json.parse("null")?);
+    let mut valid=true;
+    if let none()=json.get(caps,"resources") {valid=false;}
+    if let none()=json.get(caps,"prompts") {valid=false;}
+    if !valid || option_unwrap_or(mcp_field(info,"name"),"")!="gitbox" {
+        return err(text_join(["Gitbox MCP initialize check returned an unexpected response:",json.encode(init)]," "));
+    }
+    let wrote=process.pipe_write(child,"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?;
+    let tools=mcp_check_reply(child,"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}")?;
+    let expected=if profile=="full" {["search_code","find_symbol","git_diff"]} else {mcp_profile_tools(profile)};
+    let mut i=0;
+    while i<3 && i<list_len(expected) {
+        if !mcp_result_has(tools,"tools","name",expected[i]) {return err(text_join(["Gitbox MCP tools check did not expose the required context tools:",json.encode(tools)]," "));}
+        i=i+1;
+    }
+    let resources=mcp_check_reply(child,"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/list\",\"params\":{}}")?;
+    if !mcp_result_has(resources,"resources","uri","gitbox://catalog") {return err(text_join(["Gitbox MCP resources check did not expose gitbox://catalog:",json.encode(resources)]," "));}
+    let prompts=mcp_check_reply(child,"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"prompts/list\",\"params\":{}}")?;
+    if !mcp_result_has(prompts,"prompts","name","understand_project") {return err(text_join(["Gitbox MCP prompts check did not expose understand_project:",json.encode(prompts)]," "));}
+    return ok(());
+}
+fn mcp_smoke_test(path target,text profile) -> result<unit> {
+    stderr("[gitbox-mcp] launching MCP handshake check");
+    let child=process.pipe_self([path("mcp"),path("serve"),target,path("--profile"),path(profile)])?;
+    let checked=mcp_smoke_exchange(child,profile);
+    let success=process.pipe_wait(child)?;
+    let complete=checked?;
+    if !success {return err("Gitbox MCP handshake process exited unsuccessfully");}
+    stderr("[gitbox-mcp] MCP handshake check passed");
+    return ok(());
+}
+fn mcp_config_text(path file) -> result<text> {
+    if !fs.exists(file)? {return ok("");}
+    let bytes=fs.read_bounded(file,18446744073709551615)?;
+    return encoding.text(bytes);
+}
+fn mcp_real_or_self(path original) -> path {
+    if let ok(real)=fs.canonical(original) {return real;}
+    return original;
+}
+fn mcp_desired_args(path target,text profile) -> list<text> {
+    return ["mcp","bridge",fs.display(target),"--profile",profile];
+}
+fn mcp_command_matches(json.Value server,path exe,list<text> argv) -> bool {
+    if let some(command)=mcp_field(server,"command") {
+        if mcp_real_or_self(path(command))==exe {
+            if let some(items)=json.get(server,"args") {
+                if let ok(actual)=json.array(items) {
+                    if list_len(actual)!=list_len(argv) {return false;}
+                    let mut i=0;
+                    for v in actual {
+                        if let some(s)=json.text(v) {
+                            if s!=argv[i] {return false;}
+                        } else {return false;}
+                        i=i+1;
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+fn mcp_setup_project(path project_target,path exe,path target,McpCliOptions options) -> result<unit> {
+    let project=mcp_canonical_directory(project_target)?;
+    let directory=fs.join(project,".codex");
+    let file=fs.join(directory,"config.toml");
+    let raw=mcp_config_text(file)?;
+    let parsed=toml.parse(raw);
+    if let err(reason)=parsed {return err(text_join(["invalid project Codex config ",fs.display(file),": ",reason],""));}
+    let document=parsed?;
+    let args=mcp_desired_args(target,options.profile);
+    if let some(servers)=json.get(document,"mcp_servers") {
+        if !toml.is_table_at(raw,["mcp_servers"])? {return err(text_join([fs.display(file),"has a non-table mcp_servers value"]," "));}
+        if let some(entry)=json.get(servers,options.name) {
+            if mcp_command_matches(entry,exe,args) {
+                stderr(text_join(["[gitbox-mcp] project registration ",json.encode_record(options.name)?," is already current in ",fs.display(file)],""));
+                return ok(());
+            }
+            if !options.force {return err(text_join(["project Codex config already has a different MCP server named ",json.encode_record(options.name)?,"; use --force to replace it"],""));}
+        }
+    }
+    let mut keys=["command","args","startup_timeout_sec","tool_timeout_sec"];
+    let mut values=[json.value(fs.display(exe))?,json.value(args)?,json.parse("20")?,json.parse("180")?];
+    if options.profile!="full" {push(keys,"enabled_tools");push(values,json.value(mcp_profile_tools(options.profile))?);}
+    let changed=toml.edit_table(raw,["mcp_servers"],options.name,keys,values,true)?;
+    let created=fs.create_dirs(directory)?;
+    let wrote=fs.replace_text_preserving_mode(file,changed)?;
+    stderr(text_join(["[gitbox-mcp] wrote trusted project registration to ",fs.display(file)],""));
+    io.write_line(text_join(["Codex will load project-scoped MCP configuration only when ",fs.display(project)," is trusted."],""))?;
+    return ok(());
+}
+fn mcp_setup(path target,McpCliOptions options) -> result<int> {
+    let ws=mcp_workspace_open(target)?;
+    if list_len(ws.repositories)==0 {return err(text_join(["no Git repositories were found for ",fs.display(ws.target)],""));}
+    stderr(text_join(["[gitbox-mcp] discovered ",int_text(list_len(ws.repositories))," repositories for ",fs.display(ws.target)],""));
+    let exe=mcp_real_or_self(process.executable()?);
+    let checked=mcp_smoke_test(ws.target,options.profile)?;
+    if options.scope=="project" {
+        let registered=mcp_setup_project(option_unwrap_or(options.project,ws.root),exe,ws.target,options)?;
+    } else {let registered=mcp_setup_user(ws.target,exe,options)?;}
+    io.write_line(text_join(["Gitbox MCP ",json.encode_record(options.name)?," is registered for ",fs.display(ws.target)," (",int_text(list_len(ws.repositories))," repositories, ",options.profile," profile)."],""))?;
+    io.write_line("Start a new Codex session, or restart the current Codex client, to load it.")?;
+    if options.scope=="user" {io.write_line(text_join(["Inspect the registration with: codex mcp get ",options.name," --json"],""))?;}
+    else {io.write_line("Inspect the project registration in .codex/config.toml.")?;}
+    return ok(0);
+}

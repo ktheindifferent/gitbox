@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std json;
+use std encoding;
+use std text;
+use sdk gitbox_storage;
+
+json struct ResearchPolicy(int minimum, bool dangerous);
+json struct ConversionStats(int documents, int failures, map<text,int> reasons, int binaries);
+struct DatasetOutcome(ArchiveStats stats, option<FilteredSnapshot> receipt, ConversionStats conversions);
+
+fn document_failed(ConversionStats prior, text reason) -> ConversionStats {
+    let mut stats=prior;
+    let mut reasons=stats.reasons;
+    let mut count=1;
+    match map_get(reasons,reason) {some(previous) {count+=previous;} none() {}}
+    put(reasons,reason,count);
+    stats.reasons=reasons;
+    stats.failures+=1;
+    return stats;
+}
+
+fn conversion_summary(ConversionStats stats) -> text {
+    let mut counts=list<text>();
+    for reason, count in stats.reasons {push(counts, text_join([reason, int_text(count)], "="));}
+    let detail=if list_len(counts)>0 {text_join([" (",text_join(counts,", "),")"],"")} else {""};
+    return text_join([int_text(stats.documents)," documents converted, ",int_text(stats.failures)," document failures",detail,", ",int_text(stats.binaries)," binaries summarized, "],"");
+}
+
+fn research_profile(ResearchPolicy policy, text base) -> text {
+    if policy.minimum==0 && !policy.dangerous {return base;}
+    let enabled=if policy.dangerous {"true"} else {"false"};
+    let ruleset=if policy.dangerous {"gitbox-dangerous-prompts-v1"} else {"disabled"};
+    let canonical=text_join(["base=",base,"\nbytes=gitbox-retained-utf8-bytes-v1\nminimum=",
+        int_text(policy.minimum),"\ndangerous=",enabled,"\nruleset=",ruleset,"\n"],"");
+    let digest=encoding.sha1(encoding.bytes(canonical));
+    return text_join([base,"-research-v1-",text.truncate_utf8(digest,12)],"");
+}
+fn inspect_dataset(ResearchPolicy policy, DatasetRow row) -> result<option<FilteredSnapshot>> {
+    if policy.minimum==0 && !policy.dangerous {return ok(none());}
+    let mut findings=list<ReceiptFinding>();
+    if policy.dangerous {
+        let mut names=list<text>();
+        let mut texts=list<text>();
+        push(names,".gitbox/provider-api-metadata.json");push(texts,row.api_metadata_json);
+        push(names,".gitbox/repository-path.txt");push(texts,row.repo_path);
+        for file in row.files {
+            push(names,file.file_path);push(texts,file.file_path);
+            push(names,file.file_path);push(texts,file.content);
+        }
+        let decision=await_rust(gitbox_storage.scan_value(names,texts))?;
+        if let some(report)=json.get(decision,"Dangerous") {
+            let evidence: ReceiptFindings = json.from_value(report)?;
+            findings=evidence.findings;
+        } else if json.text(decision)!=some("Retain") {
+            return err("unexpected research scanner response");
+        }
+    }
+    let input=ReceiptPrefix("gitbox.filtered-parquet-receipt.v1",row.source,text.ascii_lower(row.provider),
+        row.source_name,row.repo_path,text.ascii_lower(row.commit_id),row.filter_profile,row.total_size_bytes);
+    return make_filtered_snapshot(input,findings,policy.minimum);
+}

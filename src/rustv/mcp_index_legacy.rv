@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std encoding;
+use std fs;
+use std json;
+
+// Gitbox v10 persists the analysis for each selected file separately. Its
+// offsets are one-based and its maps are encoded as sequences of typed pairs.
+json struct McpV10Chunk(int start_line,int end_line,int token_count,map<text,int> frequencies,map<int,f32> semantic,text kind,option<text> symbol,list<text> risk_rule_ids);
+json struct McpV10Dependency(text from_repository,option<text> to_repository,text dependency,text kind,text path,int line);
+json struct McpV10File(text repository,text path,int size,int change_stamp,option<int> total_chunks,option<bool> budget_limited,list<McpV10Chunk> chunks,list<McpIndexSymbol> symbols,option<list<McpSyntaxFact>> syntax,option<list<McpExactFact>> exact_facts,option<list<McpEngineeringFact>> engineering_facts,list<text> packages,list<McpV10Dependency> dependencies,list<McpContract> contracts);
+json struct McpV10Index(int version,text workspace_identity,int generated_unix_seconds,list<McpV10File> files);
+
+fn mcp_v10_path(text identity) -> path {
+    return fs.join(fs.join(mcp_cache_base(),"gitbox/mcp"),text_join([identity,".json.zst"],""));
+}
+fn mcp_v10_stamp(int change_stamp) -> text {
+    return text_join(["v10:",int_text(change_stamp)],"");
+}
+fn mcp_import_v10(path file,text identity,option<McpIndexControl> control) -> result<option<McpIndexCache>> {
+    let input:McpV10Index=json.read_zstd(file,536870912,1073741824)?;
+    if input.version!=10 || input.workspace_identity!=identity {return ok(none());}
+    let mut records=map<text,McpIndexedFile>();
+    for entry in input.files {
+        mcp_check_request(control)?;
+        let key=json.encode_record([entry.repository,entry.path])?;
+        let mut chunks=list<McpIndexChunk>();
+        let mut risk=false;
+        for saved in entry.chunks {
+            if list_len(saved.risk_rule_ids)>0 {risk=true;}
+            push(chunks,McpIndexChunk(saved.start_line,saved.end_line,saved.token_count,saved.frequencies,saved.semantic,saved.kind,saved.symbol,saved.risk_rule_ids));
+        }
+        let mut dependencies=list<McpIndexDependency>();
+        for edge in entry.dependencies {push(dependencies,McpIndexDependency(edge.dependency,edge.line,edge.kind));}
+        let facts=option_unwrap_or(entry.syntax,list<McpSyntaxFact>());
+        let exact=option_unwrap_or(entry.exact_facts,list<McpExactFact>());
+        let engineering=option_unwrap_or(entry.engineering_facts,list<McpEngineeringFact>());
+        put(records,key,McpIndexedFile(entry.repository,entry.path,entry.size,mcp_v10_stamp(entry.change_stamp),chunks,entry.symbols,facts,dependencies,entry.packages,entry.contracts,exact,engineering,option_unwrap_or(entry.budget_limited,false),risk,some(option_unwrap_or(entry.total_chunks,0))));
+    }
+    return ok(some(McpIndexCache(mcp_index_version(),input.generated_unix_seconds,records)));
+}
+
+// Cached partial analyses may be reused at the same or a smaller quota. If
+// the new quota needs a chunk the cache never stored, collect the source again.
+fn mcp_fit_index_file(McpIndexedFile entry,int available) -> option<McpIndexedFile> {
+    if available==0 {return none();}
+    let stored=list_len(entry.chunks);
+    let total=option_unwrap_or(entry.total_chunks,if entry.limited {stored+1} else {stored});
+    if total==18446744073709551615 || (stored<available && stored<total) {return none();}
+    if stored<=available {return some(entry);}
+    let mut result=entry;
+    let mut chunks=list<McpIndexChunk>();
+    let mut risk=false;
+    let mut index=0;
+    while index<available {
+        let chunk=entry.chunks[index];
+        if list_len(chunk.risk_rules)>0 {risk=true;}
+        push(chunks,chunk);
+        index+=1;
+    }
+    let last=chunks[available-1].end;
+    let mut symbols=list<McpIndexSymbol>();
+    for symbol in entry.symbols {if symbol.line<=last {push(symbols,symbol);}}
+    let mut facts=list<McpSyntaxFact>();
+    for fact in entry.syntax {if fact.start_line<=last {push(facts,fact);}}
+    result.chunks=chunks;result.symbols=symbols;result.syntax=facts;
+    result.limited=available<total;result.risk=risk;result.total_chunks=some(total);
+    return some(result);
+}

@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Generated from Gitbox ac2fcf9 src/parquet_export.rs with rustv-import.
+fn document_failure_category(text error) -> text {
+    if (text_contains(error, "unavailable") || text_contains(error, "outside the sandboxed system runtime")) {
+        return "missing_tool";
+    } else if text_contains(error, "timeout") {
+        return "timeout";
+    } else if text_contains(error, "workspace limit") {
+        return "workspace_limit";
+    } else if (text_contains(error, "output limit") || text_contains(error, "text limit")) {
+        return "output_limit";
+    } else if ((text_contains(error, "no useful plaintext") || text_contains(error, "did not produce plaintext")) || text_contains(error, "not UTF-8")) {
+        return "no_useful_text";
+    } else if text_contains(error, "converter exited") {
+        return "converter_error";
+    } else {
+        return "extraction_error";
+    }
+}

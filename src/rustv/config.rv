@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std io;
+use std fs;
+use std env;
+use std text;
+use std encoding;
+
+fn config_path() -> result<path> {
+    let os = env.os();
+    if os == "windows" {
+        match env.path("APPDATA") {
+            some(base) { return ok(fs.join(base,"gitbox/config")); }
+            none() { return err("APPDATA is not set; pass --config PATH"); }
+        }
+    }
+    if os != "macos" {
+        match env.path("XDG_CONFIG_HOME") {
+            some(base) { return ok(fs.join(base,"gitbox/config")); }
+            none() {}
+        }
+    }
+    match env.path("HOME") {
+        some(home) {
+            let relative = if os == "macos" { "Library/Application Support/gitbox/config" } else { ".config/gitbox/config" };
+            return ok(fs.join(home,relative));
+        }
+        none() {return err("HOME is not set; pass --config PATH");}
+    }
+}
+fn config_command(text action, list<path> arguments) -> result<int> {
+    let mut file = path("");
+    if list_len(arguments) == 2 { file = config_path()?; }
+    else if list_len(arguments) == 4 && path_text(arguments[2])? == "--config" { file = arguments[3]; }
+    else {return err("expected config path|init [--config PATH]");}
+    if action == "path" {io.write_line(fs.display(file))?; return ok(0);}
+    if action != "init" {return err(text_join(["unknown config command",action]," "));}
+    match fs.parent(file) {
+        some(parent) { let made = fs.create_dirs(parent)?; }
+        none() {}
+    }
+    let created = fs.create_text(file,config_template())?;
+    io.write_line(fs.display(file))?;
+    io.write_line(if created {"created config"} else {"config already exists"})?;
+    return ok(0);
+}
+fn config_template() -> text {
+    return "# gitbox config\n# Tokens stay in environment variables, not in this file.\n\n[source github]\nprovider = github\ntoken_env = GITHUB_TOKEN\n# https = false\n# include_archived = false\n# lfs = false\n# archive = false\n# parquet = false\n# parquet_shard = false\n# compress = false\n# extract_documents = false\n# extract_binaries = false\n# delete_after_export = false\n# fork = false\n# min_stars = 10\n# min_contributors = 2\n# language = rust\n# license = MIT\n# filter_dangerous_repos = false\n# skip_bytes_less_than = 0\n# include_owner = my-user\n# exclude_repo = scratch*\n# token_command = gh auth token\n\n# [source gitlab]\n# provider = gitlab\n# api_url = https://gitlab.com/api/v4\n# token_env = GITLAB_TOKEN\n\n# [source gitea]\n# provider = gitea\n# api_url = https://git.example.com\n# token_env = GITEA_TOKEN\n# https = true\n";
+}
+
+fn setting_bool(text value) -> result<bool> {
+    if value=="true" || value=="yes" || value=="1" {return ok(true);}
+    if value=="false" || value=="no" || value=="0" {return ok(false);}
+    return err(text_join(["invalid configuration boolean",value],": "));
+}
+fn strip_config_comment(text input) -> text {
+    if !text_contains(input,"#") {return input;}
+    let mut quote="";
+    let mut escaped=false;
+    for offset, ch in input {
+        if escaped {escaped=false;}
+        else if ch=="\\" && quote!="'" {escaped=true;}
+        else if quote!="" {if ch==quote {quote="";}}
+        else if ch=="'" || ch=="\"" {quote=ch;}
+        else if ch=="#" {return input[..offset];}
+    }
+    return input;
+}
+fn configured_sources(path file, bool output_json) -> result<list<Forge>> {
+    let data = encoding.text(fs.read_bounded(file,8388608)?)?;
+    let mut sources = list<Forge>();
+    let mut names = map<text,bool>();
+    let mut current = default_forge("","",true,output_json);
+    for index, raw in text.iter_split(data,"\n") {
+        let line=text.trim(strip_config_comment(raw));
+        if line=="" {continue;}
+        if text.starts_with(line,"[") && text.ends_with(line,"]") {
+            if current.source_name!="" {push(sources,validate_source(current)?);}
+            let inside=text.trim(text.strip_edges(line,"[","]")?);
+            if !text.starts_with(inside,"source") {return err("expected source configuration section");}
+            let name=text.trim(text.strip_edges(inside,"source","")?);
+            if !text.portable_name(name) || text.ascii_lower(name)==".gitbox" {return err("invalid configuration source name");}
+            let key=text.ascii_lower(name);
+            match map_get(names,key) {some(seen) {return err("duplicate configuration source");} none() {}}
+            put(names,key,true);
+            current=default_forge("",name,true,output_json);
+            current.credential_config=file;
+            continue;
+        }
+        if current.source_name=="" {return err("configuration key outside a source section");}
+        let pair=text.split_once(line,"=")?;
+        let key=text.trim(pair[0]);
+        let value=text.trim(pair[1]);
+        if key=="provider" {current.provider=value;}
+        else if key=="api_url" {current.base=text.trim_end_slashes(value);}
+        else if key=="include_owner" || key=="exclude_owner" || key=="include_repo" || key=="exclude_repo" {
+            current.filters=add_pattern(current.filters,key,value);
+        }
+        else if metadata_key(key) {current.metadata=with_metadata_filter(current.metadata,key,value)?;}
+        else if key=="git_credential_origin" {current.git_credential_origin=text.trim_end_slashes(value);}
+        else if key=="token_command" {current.token_command=value;}
+        else if key=="token_env" {current.token_env=value;}
+        else if key=="https" {current.https=setting_bool(value)?;}
+        else if key=="include_archived" {current.archived=setting_bool(value)?;}
+        else if key=="archive" {current.archive=setting_bool(value)?;}
+        else if key=="parquet" {current.parquet=setting_bool(value)?;}
+        else if key=="delete_after_export" {current.cleanup=setting_bool(value)?;}
+        else if key=="lfs" {current.lfs=setting_bool(value)?;}
+        else if key=="backup_remote_template" {current.backup=value;}
+        else if key=="filter_dangerous_repos" {let mut policy=current.research;policy.dangerous=setting_bool(value)?;current.research=policy;}
+        else if key=="skip_bytes_less_than" {let mut policy=current.research;policy.minimum=parse_int(value)?;current.research=policy;}
+        else if key=="extract_binaries" {current.binaries=setting_bool(value)?;}
+        else if key=="parquet_shard" {current.shard=setting_bool(value)?;}
+        else if key=="compress" {current.compress=setting_bool(value)?;}
+        else if key=="extract_documents" {current.documents=setting_bool(value)?;}
+        else {return err(text_join(["unsupported config key",key,"on line",int_text(index+1)]," "));}
+    }
+    if current.source_name!="" {push(sources,validate_source(current)?);}
+    if list_len(sources)==0 {return err("configuration has no source sections");}
+    return ok(sources);
+}
+fn validate_source(Forge source) -> result<Forge> {
+    if source.provider=="" {return err("source requires a provider");}
+    if (source.research.minimum>0 || source.research.dangerous) && !source.parquet {return err("research filtering requires parquet");}
+    if source.cleanup && (source.lfs || !source.archive && !source.parquet) {return err("delete_after_export requires committed exports and cannot be combined with LFS");}
+    if source.binaries && !source.parquet {return err("extract_binaries requires parquet");}
+    if source.shard && !source.parquet {return err("parquet_shard requires parquet");}
+    if source.documents && !source.parquet {return err("extract_documents requires parquet");}
+    if source.compress && !source.parquet && !source.archive {return err("compress requires archive or parquet");}
+    return finish_forge(source);
+}

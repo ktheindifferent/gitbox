@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use sdk gitbox_storage;
+use std io;
+use std fs;
+use std text;
+
+struct ShardState(option<gitbox_storage.Index> index, int shards_written, int rows_superseded, int parts_rewritten);
+
+fn packed_export(ShardState state, text fingerprint) -> result<bool> {
+    match state.index {
+        some(index) {return gitbox_storage.contains(index,fingerprint);}
+        none() {return ok(false);}
+    }
+}
+fn verified_part(ShardState state, text fingerprint) -> result<option<path>> {
+    match state.index {
+        some(index) {return gitbox_storage.packed_path(index,fingerprint);}
+        none() {return ok(none());}
+    }
+}
+fn report_shard(Forge forge, text status, path output, text message) -> result<int> {
+    let file=fs.display(output);
+    if forge.output_json {return sync_event(forge,"parquet_shard","",status,file,message);}
+    if status=="failed" {
+        stderr(text_join(["fail parquet shard ",forge.source_name," -> ",file,": ",message],""));
+    } else {
+        io.write_line(text_join(["parquet shard ",status," ",forge.source_name," -> ",file," (",message,")"],""))?;
+    }
+    return ok(0);
+}
+fn reload_shards(ShardState previous, SyncOptions options) -> result<ShardState> {
+    let mut state=previous;
+    if options.shard && !options.dry_run {
+        let root=fs.checked_join(options.root,".gitbox/parquet")?;
+        state.index=some(await_rust(gitbox_storage.index(root))?);
+    }
+    return ok(state);
+}
+fn prepare_shards(Forge forge, SyncOptions options, list<ExcludedRepo> excluded) -> result<ShardState> {
+    let mut state=ShardState(none(),0,0,0);
+    if !options.parquet {return ok(state);}
+    let root=fs.checked_join(options.root,".gitbox/parquet")?;
+    if options.shard && !options.dry_run {
+        let parts=fs.checked_join(options.root,".gitbox/parquet-shards")?;
+        let checking=report_shard(forge,"verifying",parts,"checking existing immutable shard checksums")?;
+        match await_rust(gitbox_storage.index(root)) {
+            ok(index) {
+                let count=gitbox_storage.index_len(index);
+                let checked=report_shard(forge,"verified",parts,text_join([int_text(count),"packed repository exports verified"]," "))?;
+                state.index=some(index);
+            }
+            err(reason) {return err(text_join(["cannot verify Parquet shards for ",forge.source_name,": ",reason],""));}
+        }
+    }
+    let mut retire = list<text>();
+    for item in excluded {
+        let name = item.row.full_name;
+        let output = export_file(options.root, name, "parquet")?;
+        if options.dry_run {
+            let event = report_export(forge, "parquet", name, "would_exclude", fs.display(output), item.reason)?;
+            continue;
+        }
+        if loose_export_exists(output)? {
+            let removed = retire_loose_export(forge, item.row, item.raw, root, output)?;
+            let event = report_export(forge, "parquet", name, "excluded", fs.display(output), item.reason)?;
+        }
+        if has_active_row(state, forge, name) {push(retire, name);}
+    }
+    if list_len(retire)>0 {
+        let stats = rewrite_exclusions(forge, options, retire, true)?;
+        state.shards_written = stats.shards;
+        state.rows_superseded = stats.superseded;
+        state.parts_rewritten = stats.rewritten;
+        return reload_shards(state, options);
+    }
+    return ok(state);
+}
+fn finish_shards(Forge forge, SyncOptions options, SyncSummary previous) -> result<SyncSummary> {
+    let mut summary=previous;
+    let root=fs.checked_join(options.root,".gitbox/parquet")?;
+    let output=fs.checked_join(options.root,".gitbox/parquet-shards")?;
+    if options.dry_run {
+        let event=report_shard(forge,"would_write",output,"approximately 512 MiB per immutable part")?;
+        return ok(summary);
+    }
+    match pack_shards(forge,root,output,summary) {
+        ok(updated) {return ok(updated);}
+        err(reason) {
+            let event=report_shard(forge,"failed",output,reason)?;
+            summary.parquet_shard_failed+=1;
+            summary.failed+=1;
+            return ok(summary);
+        }
+    }
+}
+fn has_loose_parquet(path root) -> result<bool> {
+    let kind=fs.link_kind(root)?;
+    if kind=="missing" {return ok(false);}
+    if kind!="directory" {return err(text_join(["Parquet dataset root ",fs.display(root)," is not a safe directory"],""));}
+    let mut pending=[root];
+    let mut found=false;
+    while list_len(pending)>0 {
+        if let some(dir)=list_pop(pending) {
+            for entry in fs.entries(dir)? {
+                if entry.kind=="link" {
+                    return err(text_join(["symbolic links are not allowed in the Parquet dataset: ",fs.display(entry.path)],""));
+                }
+                if entry.kind=="directory" {
+                    if let some(name)=fs.file_name(entry.path) {
+                        if !text.starts_with(fs.display(name),".") {push(pending,entry.path);}
+                    }
+                } else if entry.kind=="file" && fs.extension(entry.path)==some(path("parquet")) {
+                    found=true;
+                }
+            }
+        }
+    }
+    return ok(found);
+}
+fn pack_shards(Forge forge, path root, path output, SyncSummary previous) -> result<SyncSummary> {
+    let mut summary=previous;
+    if !has_loose_parquet(root)? {
+        let event=report_shard(forge,"unchanged",output,"no loose per-repository Parquet files to combine")?;
+        return ok(summary);
+    }
+    let start=report_shard(forge,"writing",output,"combining loose records into approximately 512 MiB parts")?;
+    let stats=await_rust(gitbox_storage.pack(root,536870912,true))?;
+    summary.parquet_shards_written+=stats.shards;
+    summary.parquet_rows_sharded+=stats.rows;
+    summary.parquet_rows_superseded+=stats.superseded;
+    summary.parquet_parts_rewritten+=stats.rewritten;
+    summary.parquet_inputs_removed+=stats.removed;
+    let message=text_join([int_text(stats.shards)," parts, ",int_text(stats.rows)," rows, ",int_text(stats.bytes),
+        " bytes; ",int_text(stats.superseded)," old rows superseded, ",int_text(stats.rewritten),
+        " parts rewritten, ",int_text(stats.removed)," loose inputs removed"],"");
+    let event=report_shard(forge,"written",output,message)?;
+    return ok(summary);
+}
+
+struct ReceiptUpdate(path file, option<fs.StagedText> staged, option<fs.FileStamp> previous);
+struct Publication(text status, text message, path output, option<ReceiptUpdate> pending);
+
+fn receipt_path(path root,text name) -> result<path> {
+    return fs.checked_join(root,text_join([".gitbox/parquet-filtered/",name,".json"],""));
+}
+fn retain_dataset(Forge forge, ListedRepo row, path root) -> result<bool> {
+    let file=receipt_path(root,row.full_name)?;
+    let cleared=clear_filtered_snapshot(file,forge.base,forge.provider,row.source,row.full_name)?;
+    return ok(true);
+}
+
+fn loose_export_exists(path output) -> result<bool> {
+    return ok(fs.entry_exists(output)? || fs.entry_exists(export_manifest_path(output))?);
+}
+
+fn retire_loose_export(Forge forge, ListedRepo row, text raw, path root, path output) -> result<unit> {
+    if fs.entry_exists(output)? {
+        let removed = await_rust(gitbox_storage.exclude(root, output, forge.base, forge.provider,
+            row.source, row.full_name, false))?;
+    } else {
+        let retired = retire_orphan_manifest(forge, row, raw, output)?;
+    }
+    if loose_export_exists(output)? {return err("loose Parquet export remains after retirement");}
+    return ok(());
+}
+
+fn has_active_row(ShardState state, Forge forge, text name) -> bool {
+    if let some(index) = state.index {
+        return gitbox_storage.logical(index, forge.base, forge.provider, forge.source_name, name);
+    }
+    return false;
+}
+
+fn finalize_receipt(ReceiptUpdate update, path output) -> result<unit> {
+    if loose_export_exists(output)? {return err("loose Parquet export remains after retirement");}
+    if let some(staged) = update.staged {return fs.publish_staged(staged);}
+    if some(fs.file_stamp(update.file)?)!=update.previous {
+        return err("filtered receipt changed during verification");
+    }
+    return ok(());
+}
+
+fn filtered_publication(ShardState state, Forge forge, text name, path output, ReceiptUpdate update,
+    text status, text message) -> result<Publication> {
+    // A packed row is still active until the batch rewrite is durable.
+    if has_active_row(state, forge, name) {
+        return ok(Publication(status, message, update.file, some(update)));
+    }
+    let published = finalize_receipt(update, output)?;
+    return ok(Publication(status, message, update.file, none()));
+}
+
+fn reuse_filtered_dataset(Forge forge, ListedRepo row, SyncOptions options, ShardState state,
+    path output, text commit, StoredReceipt stored) -> result<option<Publication>> {
+    if stored.row.commit_id!=commit || loose_export_exists(output)? {return ok(none());}
+    let base = dataset_profile(options.compress, options.documents, options.binaries)?;
+    if stored.row.research_profile!=research_profile(options.research, base) {return ok(none());}
+    let update = ReceiptUpdate(stored.file, none(), some(stored.stamp));
+    let reused = filtered_publication(state, forge, row.full_name, output, update,
+        "filtered_unchanged", filtered_message(stored.row)?)?;
+    return ok(some(reused));
+}
+
+fn exclude_dataset(Forge forge, ListedRepo row, text raw, SyncOptions options, ShardState state,
+    path output, FilteredSnapshot receipt, option<fs.FileStamp> previous) -> result<Publication> {
+    let root = fs.checked_join(options.root, ".gitbox/parquet")?;
+    let file = receipt_path(options.root, row.full_name)?;
+    let parent = usable_parent(file)?;
+    let made = fs.create_dirs(parent)?;
+    if fs.link_kind(parent)?!="directory" {return err("invalid filtered receipt directory");}
+
+    // Reserve and sync the receipt before retiring any data. A failed
+    // retirement leaves the previous receipt intact and discards the stage.
+    let staged = fs.stage_text(file, receipt.content, previous)?;
+    let removed = retire_loose_export(forge, row, raw, root, output)?;
+    let update = ReceiptUpdate(file, some(staged), previous);
+    return filtered_publication(state, forge, row.full_name, output, update, "filtered", receipt.message);
+}

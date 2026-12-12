@@ -1,6 +1,6 @@
 # gitbox
 
-`gitbox` is a Rust CLI and library for mirroring repositories and turning
+`gitbox` is a RustV application with Rust library bindings for mirroring repositories and turning
 public forge data into resumable, versioned research datasets. It supports
 GitHub, GitLab, Gitea, Forgejo, and compatible self-hosted instances.
 
@@ -27,28 +27,41 @@ different owners do not collide.
 
 ## Build and install
 
-Gitbox requires a current Rust toolchain plus `git` and `curl` at runtime.
-Build and install the CLI from this checkout with:
+This branch targets the unreleased **RustV 0.0.2-dev** SDK on x86-64 GNU/Linux. Build [the pinned compiler and SDK](https://github.com/ktheindifferent/RustV/commit/f664964596dea4301633c4c05d47b13b7b028749) once. The full SDK includes Git, Git LFS, the document converters and the desktop runtime. The published 0.0.1 SDK lacks the required language and storage APIs.
+
+The SDK build uses Rust, Cargo, GNU Make, Python 3 and Docker Buildx. See the [Linux toolchain guide](https://github.com/ktheindifferent/RustV/blob/f664964596dea4301633c4c05d47b13b7b028749/docs/toolchain.md#multi-file-applications-and-the-linux-sdk) for host prerequisites. From the Gitbox checkout, run
 
 ```sh
-cargo test --all-targets
-cargo install --path . --locked --force
-gitbox --help
+git clone https://github.com/ktheindifferent/RustV.git ../RustV-gitbox-sdk
+git -C ../RustV-gitbox-sdk checkout --detach f664964596dea4301633c4c05d47b13b7b028749
+make -C ../RustV-gitbox-sdk sdk-linux-full
+export RUSTV_SDK="$HOME/.local/share/rustv/gitbox-002-f664964"
+mkdir -p "$RUSTV_SDK"
+tar -xzf ../RustV-gitbox-sdk/build/rustv-linux-full-sdk.tar.gz -C "$RUSTV_SDK"
+make check-sdk gitbox gitbox-gtk research-export
+./build/gitbox --help
+make install PREFIX="$HOME/.local"
 ```
 
-The archive and ordinary Parquet exporters are built into Gitbox. Optional
-document conversion additionally requires Bubblewrap, `prlimit`, Poppler,
-LibreOffice, and/or Calibre as described below. `git-lfs` is required only with
-`--lfs`.
+Keep the SDK at its build-time location. The Linux executables embed its loader and library paths. Set `RUSTV_SDK` to that directory when building and testing. To try the standalone [RustV export example](examples/research_export.rv), run `./build/research-export /path/to/checkout /tmp/repository.parquet`.
+
+### Verify the port
+
+The test fixtures use Python 3.11 or later with PyArrow and Paramiko, Git, Git LFS, OpenSSH client tools, OpenSSL and Zstandard. They create temporary repositories and local servers.
+
+| Command | What it checks |
+| --- | --- |
+| `make check-sdk` | Compares the sources used by the precompiled Gitbox storage package with the SDK’s SHA-256 manifest. Rebuild the SDK after changing those sources. |
+| `make check` | Exercises the CLI, desktop, export and recovery workflows, MCP tools, document engines and local Git transports. |
+| `make check-parity` | Builds the pinned Rust CLI and three reference exporters with Cargo, runs the application tests against them, then checks eight end-to-end sync scenarios. |
+| `make check-compat` | Runs the Rust consumer and command adapter tests with Cargo. |
+
+`make check-parity` reads [the Rust baseline at `ff387de`](https://github.com/ktheindifferent/gitbox/tree/ff387de951073b07bfa2bad1928157477d58687b) from Git history in a temporary directory. Your current branch and working files stay in place. For a shallow clone, pass `GITBOX_REFERENCE_CHECKOUT=/path/to/full/gitbox`. Reports in `build/gitbox-validation/` include the shared CLI comparisons and checks of checkout contents, file modes, export bytes, exit codes and output streams. The eight scenarios allow only clock-dependent index progress and elapsed time to vary. The port also checks closed output pipes separately and reports write failures as ordinary CLI errors. To use an existing Rust CLI for individual tests, set `GITBOX_REFERENCE_CLI` to its absolute path.
 
 ## Current scope
 
-- Keeps provider and most Git operations lightweight by using the host `curl`
-  and `git` commands; credential storage uses encrypted Rust and OS-keyring
-  support.
-- Uses the host `curl` command to call provider APIs.
-- Uses an embedded libgit2/OpenSSL transport for anonymous external HTTPS
-  clones and fetches, while other Git operations use the host `git` command.
+- Uses the SDK HTTP client for provider requests and its Git transports for clones and updates.
+- Stores named credentials in the SDK's encrypted per-user vault.
 - Supports cursor- and page-based public discovery from GitHub, GitLab, Gitea, and
   compatible Forgejo APIs, either for an instance or one owner. It never
   silently treats a truncated feed as complete and stops at a 100,000-page
@@ -83,10 +96,11 @@ LibreOffice, and/or Calibre as described below. `git-lfs` is required only with
   retrieval, context packs, repository/contract graphs, change impact, live Git
   context, resources, and guided workflows across one or more local roots.
 - Retries transient HTTPS clone/fetch transport failures without disabling TLS
-  verification, uses a bounded anonymous system-Git fallback with visible
-  progress, and skips Gitea/GitLab repositories explicitly reported as empty.
+  verification, uses the SDK’s bundled Git for bounded anonymous fallback attempts, and skips Gitea/GitLab repositories explicitly reported as empty.
 
 ## Usage
+
+The following is the pinned upstream help text. In the RustV port, credential import reads the sources you explicitly select, as described in the credential section below.
 
 ```text
 usage: gitbox [sync] <directory> [options]
@@ -375,12 +389,12 @@ available: `understand_project`, `trace_feature`, `review_worktree`,
 
 ### Persistent indexing and freshness
 
-The first retrieval creates compressed indexes below
-`${XDG_CACHE_HOME:-~/.cache}/gitbox/mcp`. A bounded collection index supports
+RustV stores its compressed indexes below
+`${XDG_CACHE_HOME:-~/.cache}/gitbox/mcp/rustv`. On the first run after upgrading, it can reuse matching per-file analyses from v10 Rust Gitbox caches. It preserves those upstream cache files. A bounded collection index supports
 graphs and global fallback; adaptive retrieval builds fuller repository shards
 only for likely-relevant projects and keeps a configurable LRU set warm. Later
 requests reuse unchanged file analyses and rebuild only changed files. An
-unchanged cache is not recompressed. Gitbox also publishes ready-to-query hot
+unchanged cache retains its bytes and modification time. Gitbox also publishes ready-to-query hot
 segments for the collection and every built shard. A restarted daemon can serve
 its protocol catalog immediately. Large global segments are loaded and
 source-fingerprint validated only when a global or graph-heavy tool requests
@@ -501,21 +515,21 @@ GitHub:
 
 ```sh
 export GITHUB_TOKEN=...
-cargo run -- ~/gitbox
+./build/gitbox ~/gitbox
 ```
 
 List repositories without cloning:
 
 ```sh
 export GITHUB_TOKEN=...
-cargo run -- list
-cargo run -- list --json
+./build/gitbox list
+./build/gitbox list --json
 ```
 
 Stream sync events for GUI/front-end integrations:
 
 ```sh
-cargo run -- ~/gitbox --json --lfs
+./build/gitbox ~/gitbox --json --lfs
 ```
 
 `sync --json` prints newline-delimited JSON events on stdout. Each line is a
@@ -534,29 +548,29 @@ Run preflight checks:
 
 ```sh
 export GITHUB_TOKEN=...
-cargo run -- doctor
+./build/gitbox doctor
 ```
 
 Use GitHub CLI's credential store instead of an exported token:
 
 ```sh
 gh auth login
-cargo run -- list --token-command 'gh auth token'
+./build/gitbox list --token-command 'gh auth token'
 ```
 
 Create a config:
 
 ```sh
-cargo run -- init
-cargo run -- config init
-cargo run -- config path
+./build/gitbox init
+./build/gitbox config init
+./build/gitbox config path
 ```
 
 Gitea:
 
 ```sh
 export GITEA_TOKEN=...
-cargo run -- ~/gitbox --provider gitea --api-url https://git.example.com
+./build/gitbox ~/gitbox --provider gitea --api-url https://git.example.com
 ```
 
 Sync all public repositories from an external Gitea/Forgejo server without a
@@ -622,13 +636,13 @@ verified exports whose checkout was already deleted, probes their current
 default-branch revisions in bounded parallel batches, and skips cloning only
 when the advertised remote commit and every requested output still match.
 
-External HTTPS transport errors are retried only when they look transient;
-certificate-validation failures are not retried through a different client.
+External HTTPS transport errors are retried only when they look transient.
+Certificate-validation failures end the operation.
 The fallback disables credential helpers and prompting, forces TLS
-verification, limits Git to HTTP(S) remote protocols, prints progress, and is
+verification, limits Git to HTTP(S) remote protocols, and is
 stopped after 15 minutes. An HTTPS API cannot downgrade cloning to HTTP, and
 non-HTTP(S) clone URLs from external APIs are rejected. Repositories
-using Git's SHA-256 object format can be mirrored by a compatible system Git,
+using Git's SHA-256 object format can be mirrored by the bundled SDK Git,
 but the current archive/Parquet exporters require SHA-1-format repositories and
 report those repositories as unsupported instead of producing a partial export.
 
@@ -827,6 +841,12 @@ deletion or resume. An interrupted rerun can verify the receipt and remote HEAD
 without recloning the filtered snapshot. A later commit or policy change is
 evaluated again.
 
+When several repositories share a part, Gitbox batches their exclusions into a
+single rewrite. For filtered snapshots the CLI stages private receipts, checks
+the replacement index and emits `filtered_finalized` after retirement succeeds.
+Requested checkout cleanup waits for this verification. `--dry-run` reports
+selection exclusions without rewriting the shard.
+
 `--extract-documents` is an explicit, Parquet-only opt-in for repositories that
 contain books, manuals, and other document-heavy material. It converts text
 from PDF; DOC/DOCX; ODT; RTF; and EPUB/MOBI/AZW/AZW3/FB2/CHM files and stores
@@ -842,10 +862,7 @@ gitbox sync gitea --external --all \
   --delete-after-export
 ```
 
-Document conversion uses sandboxed external parsers. `bwrap` (Bubblewrap) and
-`prlimit` are required for every conversion; PDF extraction additionally needs
-`pdftotext` from Poppler, DOC/DOCX/ODT/RTF extraction needs `libreoffice` or
-`soffice`, and ebook extraction needs Calibre's `ebook-convert`. Missing tools,
+The full SDK runs document parsers inside a resource-limited sandbox. It includes Poppler for PDF, LibreOffice for office documents and Calibre for ebooks. Missing tools,
 Git LFS pointers, malformed or encrypted documents, empty/scanned-image-only
 results, parser failures, and oversized inputs are soft exclusions: the
 repository export continues and the status reports converted-document and
@@ -920,14 +937,14 @@ GitLab:
 
 ```sh
 export GITLAB_TOKEN=...
-cargo run -- ~/gitbox --provider gitlab
+./build/gitbox ~/gitbox --provider gitlab
 ```
 
 Self-hosted GitLab:
 
 ```sh
 export GITLAB_TOKEN=...
-cargo run -- ~/gitbox --provider gitlab --api-url https://gitlab.example.com/api/v4
+./build/gitbox ~/gitbox --provider gitlab --api-url https://gitlab.example.com/api/v4
 ```
 
 Multiple sources:
@@ -967,17 +984,17 @@ include_archived = true
 ```
 
 ```sh
-cargo run -- ~/gitbox --config gitbox.conf
-cargo run -- list --config gitbox.conf
-cargo run -- doctor --config gitbox.conf
+./build/gitbox ~/gitbox --config gitbox.conf
+./build/gitbox list --config gitbox.conf
+./build/gitbox doctor --config gitbox.conf
 ```
 
 Filters can be passed on the command line or stored in config files:
 
 ```sh
-cargo run -- list --include-owner openai --exclude-repo '*archive'
-cargo run -- ~/gitbox --include-repo 'tool-*'
-cargo run -- ~/gitbox --lfs
+./build/gitbox list --include-owner openai --exclude-repo '*archive'
+./build/gitbox ~/gitbox --include-repo 'tool-*'
+./build/gitbox ~/gitbox --lfs
 ```
 
 ```ini
@@ -996,9 +1013,7 @@ Git LFS:
 gitbox ~/gitbox --lfs
 ```
 
-When `--lfs` or `lfs = true` is set, Gitbox requires `git-lfs` and runs
-`git lfs pull` after cloning or updating each repository. Without this option,
-LFS files follow your normal Git LFS smudge settings.
+When `--lfs` or `lfs = true` is set, Gitbox uses the bundled Git LFS client to hydrate files after cloning or updating. Committed-tree archive and dataset exports read the original pointer blobs.
 
 Backup destinations:
 
@@ -1020,23 +1035,13 @@ gitbox credential delete github
 gitbox credential import
 ```
 
-Credentials are stored in an encrypted file next to the Gitbox config. The
-encryption key is generated by Gitbox and stored in the OS keychain. To remove a
-dependency on `gh`, configure:
+Gitbox saves encrypted entries next to the selected config and stores the generated master key in the SDK's per-user data directory. Back up both locations together. Use a named credential as a token source with the following setting.
 
 ```ini
-token_command = gitbox credential get github
+token_command = gitbox credential get github.token
 ```
 
-`credential import` detects:
-
-- `GITHUB_TOKEN`, `GITLAB_TOKEN`, and `GITEA_TOKEN`
-- `gh auth token`, when `gh` is available
-- common SSH keypairs from `~/.ssh`
-
-Imported names are grouped by account-style prefixes, for example
-`github.token`, `github.ssh.id_ed25519.private`, and
-`github.ssh.id_ed25519.public`.
+`credential import` reads nonempty `GITHUB_TOKEN`, `GITLAB_TOKEN` and `GITEA_TOKEN` variables supplied to that process. For GitHub CLI, pipe the selected token into `gitbox credential import --github-token-stdin`. Use `--ssh-key FILE` for individual SSH key files. To migrate the Rust version's encrypted vault, run `gitbox credential import --legacy --config FILE` and supply the matching master key on standard input.
 
 Background sync service:
 
@@ -1046,18 +1051,14 @@ gitbox service status
 gitbox service remove
 ```
 
-On Linux this installs a user `systemd` timer named `gitbox-sync.timer` that
-runs every 5 minutes even when the GTK control panel is closed.
-Relative target/config paths are resolved at installation, and token commands
-retain the installation working directory. Reinstall an existing timer to
-update its generated service and script.
+On Linux the SDK timer runs the first sync after one minute and schedules subsequent runs every five minutes. The worker can run while the control panel is closed. Installation records the executable, working directory and argument vector. Installation also registers an XDG desktop autostart entry that resumes the saved schedule at login. On a headless host, a boot or login launcher can run `gitbox service start`. Uninstalling removes the registration.
 
 Pruning is report-only unless explicitly confirmed:
 
 ```sh
-cargo run -- ~/gitbox --prune-local
-cargo run -- ~/gitbox --prune-local --confirm-prune
-cargo run -- ~/gitbox --prune-local --confirm-prune --dry-run
+./build/gitbox ~/gitbox --prune-local
+./build/gitbox ~/gitbox --prune-local --confirm-prune
+./build/gitbox ~/gitbox --prune-local --confirm-prune --dry-run
 ```
 
 If neither `--config` nor `--no-default-config` is passed and the OS-default
@@ -1074,11 +1075,9 @@ between hosts that have the same `owner/repo` path.
 
 ## Rust crate integration
 
-The binary is a thin adapter over the `gitbox` library crate. Applications can
-create deterministic archives, policy-aware per-repository Parquet rows,
-filtered receipts, and current-row shards without spawning the CLI. The main
-export types are under `gitbox::archive`, `gitbox::parquet_export`,
-`gitbox::research`, `gitbox::filter_receipt`, and `gitbox::parquet_shard`.
+Rust applications can continue to depend on this repository’s `gitbox` crate. It exposes `archive`, `parquet_export`, `research`, `filter_receipt` and `parquet_shard`. The adapter embeds a RustV worker for application operations. The Rust API keeps its receipt implementation and shares the SDK’s shard transaction code. Building the adapter requires Cargo and the full SDK. [Consumer build options](src/rustv/compat/README.md)
+
+The RustV CLI parses Git advertisements, decodes training text and writes and verifies canonical v1 receipts. The SDK precompiles RustV code for research classification, binary summaries and checkout discovery. Rust provides the shard transactions, guarded checkout quarantine and Arrow/Parquet encoding.
 
 ```rust
 use gitbox::parquet_export::{
@@ -1135,32 +1134,15 @@ distributing a combined work must satisfy the license's requirements.
 
 ## Project layout
 
-- `src/app.rs`: provider discovery, CLI/config parsing, sync/resume orchestration,
-  cleanup, and reporting.
-- `src/archive.rs`: deterministic committed-tree `.tar.zst` snapshots.
-- `src/parquet_export.rs`: retained-text assembly, document/binary extraction,
-  Arrow schema, and atomic per-repository writes.
-- `src/research.rs`: versioned retained-byte and dangerous-instruction policy.
-- `src/filter_receipt.rs`: durable proof for intentionally excluded snapshots.
-- `src/parquet_shard.rs`: checksum index, sharding, logical-row replacement,
-  and crash recovery.
-- `src/lib.rs`: documented reusable API surface; `src/main.rs` is intentionally
-  only the binary adapter.
+- `src/rustv/main.rv`, `cli.rv`, `discovery.rv` and `sync.rv` implement the CLI, forge discovery and synchronization.
+- `src/rustv/mcp_index*.rv` build the persistent index. The other `mcp_*.rv` modules implement ranking, context, history, project memory, transport and the MCP tools.
+- `src/rustv/archive.rv`, `dataset.rv`, `research.rv` and `shards.rv` implement the export and research APIs. `filtered_receipt.rv` and `retirement.rv` coordinate receipt verification and removal of superseded rows.
+- `src/rustv/storage` mirrors the Gitbox package compiled into the RustV SDK. Its RustV modules and `src/rustv/training_text.rv` are included in `make check-sdk`.
+- `src/rustv/compat` provides the Rust library bindings. The native research exporter is in `examples/research_export.rv`.
 
 ## Native GUI
 
-The first native shell lives in `gui/linux`. It is a GTK4 app that runs the
-installed `gitbox` CLI and streams `sync --json` events into a native window:
-
-```sh
-meson setup builddir gui/linux
-meson compile -C builddir
-./builddir/gitbox-gtk
-```
-
-The Linux app includes a generated Gitbox icon and registers a StatusNotifier
-tray/status item when the desktop supports it. The main window hides on close
-and can be reopened from the tray icon.
+Build `gitbox-gtk` and place it beside the matching CLI. It opens the Gitbox controls on an SDK-owned display and exposes the tray on the session's private D-Bus. Run `./build/gitbox-gtk --session ./gitbox-display` to print the local viewer endpoint. Closing the main window returns to the tray. [Desktop controls and connection instructions](gui/linux/README.md)
 
 ## License and donations
 
@@ -1169,15 +1151,13 @@ distribution as long as they are optional and do not add extra restrictions or
 remove the recipient's GPL rights.
 
 ```sh
-GITBOX_DONATE_URL=https://example.com/support cargo run -- donate
+GITBOX_DONATE_URL=https://example.com/support ./build/gitbox donate
 ```
 
 The `donate` command is informational only. It does not unlock features.
 
 For private repositories, API access and clone access are separate concerns. The
-token lets `gitbox` list repositories. Cloning still depends on your Git setup:
-SSH keys for the default SSH mode, or Git credential configuration when using
-`--https`.
+token lets `gitbox` list repositories. For account SSH, select an SSH agent or set `RUSTV_SSH_IDENTITY_FILE` to an owner-only key. Set `RUSTV_SSH_KNOWN_HOSTS` to select a trusted hosts file. For private HTTPS, use an origin-scoped SDK vault credential.
 
 Existing repositories are skipped when they need human judgment:
 

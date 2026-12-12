@@ -2,40 +2,35 @@
 name = "gitbox"
 version = "0.1.0"
 edition = "2024"
-description = "Repository sync and research-dataset tooling for GitHub, GitLab, and Gitea forges."
 license = "GPL-3.0-only"
+description = "Rust consumer bindings for the RustV Gitbox application"
+publish = false
+build = "src/rustv/compat/build.rs"
 
 [dependencies]
-aes-gcm = "0.10"
 arrow-array = "59.2"
 arrow-schema = "59.2"
-git2 = { version = "0.21", default-features = false, features = ["https", "vendored-libgit2"] }
 libc = "0.2"
-notify = "6.1"
 parquet = { version = "59.2", default-features = false, features = ["arrow", "zstd"] }
-rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
-tar = "0.4"
-toml = "1.1"
-toml_edit = "0.25"
-tree-sitter = "0.25"
-tree-sitter-c = "0.24"
-tree-sitter-cpp = "0.23"
-tree-sitter-go = "0.23"
-tree-sitter-java = "0.23"
-tree-sitter-javascript = "0.23"
-tree-sitter-python = "0.23"
-tree-sitter-rust = "0.24"
-tree-sitter-typescript = "0.23"
-zstd = "0.13"
+tempfile = "3"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3", features = ["linux-native-sync-persistent", "crypto-rust"] }
+[build-dependencies]
+sha2 = "0.10"
 
-[target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3", features = ["apple-native"] }
+[lib]
+path = "src/rustv/compat/src/lib.rs"
 
-[target.'cfg(target_os = "windows")'.dependencies]
-keyring = { version = "3", features = ["windows-native"] }
+[[test]]
+name = "exports"
+path = "src/rustv/compat/tests/exports.rs"
+
+[[bin]]
+name = "gitbox"
+path = "src/rustv/compat/src/main.rs"
+
+[[test]]
+name = "cli"
+path = "src/rustv/compat/tests/cli.rs"

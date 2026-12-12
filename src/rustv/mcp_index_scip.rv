@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Offsets refer to one bounded, immutable source buffer, including nested messages.
+use std bytes;
+use std encoding;
+use std text;
+
+struct McpWireInt(int value,int next);
+struct McpWireField(int number,int wire,int value,int start,int end);
+fn mcp_varint(bytes data,int from,int end) -> result<McpWireInt> {
+    let mut cursor=from;let mut multiplier=1;let mut value=0;
+    while cursor<end {
+        let word=byte_at(data,cursor);cursor+=1;
+        if cursor-from==10 && word>1 {return err("protobuf varint exceeds 10 bytes");}
+        value+=(word%128)*multiplier;
+        if word<128 {return ok(McpWireInt(value,cursor));}
+        if cursor-from>=10 {return err("protobuf varint exceeds 10 bytes");}
+        multiplier*=128;
+    }
+    return err("truncated protobuf varint");
+}
+fn mcp_wire_fields(bytes data,int start,int end) -> result<list<McpWireField>> {
+    let mut fields=list<McpWireField>();let mut cursor=start;
+    while cursor<end {
+        let key=mcp_varint(data,cursor,end)?;cursor=key.next;
+        let number=key.value/8;let wire=key.value%8;
+        if number==0 {return err("protobuf field number zero is invalid");}
+        if number>4294967295 {return err("protobuf field is too large");}
+        if wire==0 {
+            let v=mcp_varint(data,cursor,end)?;push(fields,McpWireField(number,wire,v.value,cursor,v.next));cursor=v.next;
+        } else if wire==2 {
+            let size=mcp_varint(data,cursor,end)?;cursor=size.next;
+            if size.value>end-cursor {return err("truncated protobuf length-delimited field");}
+            push(fields,McpWireField(number,wire,0,cursor,cursor+size.value));cursor+=size.value;
+        } else if wire==1 || wire==5 {
+            let count=if wire==1 {8} else {4};
+            if count>end-cursor {return err(if wire==1 {"truncated protobuf fixed64"} else {"truncated protobuf fixed32"});}
+            cursor+=count;
+        } else {return err(text_join(["unsupported protobuf wire type ",int_text(wire)],""));}
+        if list_len(fields)>2000000 {return err("protobuf message exceeds the field safety limit");}
+    }
+    return ok(fields);
+}
+fn mcp_wire_text(bytes data,list<McpWireField> fields,int number) -> option<text> {
+    for field in fields {if field.number==number && field.wire==2 {
+        if let ok(s)=encoding.text(bytes.index_range(data,field.start,some(field.end),false)) {return some(s);}
+    }}
+    return none();
+}
+fn mcp_wire_num(list<McpWireField> fields,int number) -> option<int> {
+    for field in fields {if field.number==number && field.wire==0 {return some(field.value);}}
+    return none();
+}
+fn mcp_line_plus_one(int value) -> int {
+    if value==18446744073709551615 {return value;}
+    return value+1;
+}
+fn mcp_scip_line(bytes data,list<McpWireField> values) -> int {
+    for tag in [8,9,1] {
+        for field in values {
+            if field.number==tag && field.wire==2 {
+                if tag==1 {if let ok(n)=mcp_varint(data,field.start,field.end) {return mcp_line_plus_one(n.value);}}
+                else if let ok(range)=mcp_wire_fields(data,field.start,field.end) {
+                    if let some(n)=mcp_wire_num(range,1) {return mcp_line_plus_one(n);}
+                }
+                break;
+            }
+        }
+    }
+    return 1;
+}
+fn mcp_binary_scip(text repo,text file,bytes data) -> result<list<McpExactFact>> {
+    let mut out=list<McpExactFact>();
+    let index=mcp_wire_fields(data,0,bytes.len(data))?;
+    for document in index {
+        if document.number!=2 || document.wire!=2 {continue;}
+        let doc=mcp_wire_fields(data,document.start,document.end)?;
+        let language=option_unwrap_or(mcp_wire_text(data,doc,4),"unknown");
+        let path_name=option_unwrap_or(mcp_wire_text(data,doc,1),"unknown");
+        let mut citation=file;
+        if path_name!="unknown" {if let ok(valid)=mcp_relative_path(path_name) {citation=path_name;}}
+        for tag in [2,3] {
+            for field in doc {
+                if field.number!=tag || field.wire!=2 {continue;}
+                let values=mcp_wire_fields(data,field.start,field.end)?;
+                let symbol=option_unwrap_or(mcp_wire_text(data,values,if tag==2 {2} else {1}),"");
+                if symbol=="" {continue;}
+                let mut roles=0;let mut line=1;let mut kind="symbol_information";
+                if tag==2 {
+                    roles=option_unwrap_or(mcp_wire_num(values,3),0);
+                    kind=if roles%2==1 {"definition"} else {"occurrence"};
+                    line=mcp_scip_line(data,values);
+                }
+                let detail=text_join(["SCIP protobuf index ",file,"; language=",language,"; roles=",int_text(roles)],"");
+                push(out,McpExactFact("scip",kind,text.truncate_utf8(symbol,1000),some(language),repo,citation,line,detail));
+                if list_len(out)>=50000 {return ok(out);}
+            }
+        }
+    }
+    return ok(out);
+}

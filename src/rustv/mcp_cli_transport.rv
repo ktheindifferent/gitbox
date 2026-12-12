@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std env;
+use std fs;
+use std io;
+use std json;
+use std process;
+use std task;
+use std text;
+use std time;
+
+struct McpSocketPaths(path socket,path pid,path log);
+struct McpDaemonClient(McpWorkspace workspace,io.LocalStream stream,task.Signals daemon,McpSharedDaemon shared,text id);
+struct McpDaemonReader(io.LocalStream stream,task.Sender sender,task.Signals cancelled);
+json struct McpPingStatus(text version,int protocol);
+
+fn mcp_read_socket(McpDaemonReader reader) -> result<unit> {
+    while true {
+        let input=io.local_read_line(reader.stream,18446744073709551615);
+        if let ok(value)=input {
+            if let some(frame)=value {
+                if text.trim(frame)=="" {continue;}
+                if let ok(message)=json.parse(frame) {
+                    if mcp_note_cancelled(reader.cancelled,message) {continue;}
+                }
+                let sent=task.send(reader.sender,frame)?;
+                continue;
+            }
+        }
+        task.mark(reader.cancelled,"");
+        let ended=task.send(reader.sender,"")?;
+        if let err(reason)=input {return err(text_join(["failed reading daemon client: ",reason],""));}
+        break;
+    }
+    return ok(());
+}
+
+fn mcp_daemon_client(McpDaemonClient client) -> result<unit> {
+    task.cache_put(client.shared.sockets,client.id,client.stream);
+    let result_value=mcp_daemon_interact(client);
+    task.cache_remove(client.shared.sockets,client.id);
+    return result_value;
+}
+fn mcp_daemon_interact(McpDaemonClient client) -> result<unit> {
+    let recorded=mcp_metric_event(client.workspace,"clients");
+    let cancelled=task.signals();
+    let frames=task.channel(256)?;
+    let readers=task.group();
+    task.submit(readers,McpDaemonReader(client.stream,frames.sender,cancelled),mcp_read_socket);
+    let snapshot=task.slot_read(client.shared.current);
+    let gen=option_unwrap_or(snapshot.value,McpDaemonGeneration(client.workspace,none(),mcp_retrieval_state(client.workspace),none()));
+    let mut session=McpSession(gen.ws,"info",0,gen.stamp,mcp_daemon_state(gen,client.shared));
+    while let some(frame)=task.receive(frames.receiver) {
+        if frame=="" {break;}
+        if let ok(message)=json.parse(frame) {
+            let method=option_unwrap_or(mcp_field(message,"method"),"");
+            let id=option_unwrap_or(json.get(message,"id"),json.parse("null")?);
+            if method=="gitbox/daemonShutdown" {
+                let response=mcp_ok(id,json.parse("{\"stopping\":true}")?,session.level)?;
+                if let some(payload)=response.message {let sent=io.local_write_line(client.stream,json.encode(payload))?;}
+                task.mark(client.daemon,"shutdown");
+                return ok(());
+            }
+            if method=="gitbox/daemonPing" {
+                if let some(request_id)=json.get(message,"id") {
+                    let response=mcp_ok(request_id,json.value(McpPingStatus("0.1.0",2))?,session.level)?;
+                    if let some(payload)=response.message {let sent=io.local_write_line(client.stream,json.encode(payload))?;}
+                }
+                continue;
+            }
+        }
+        let reply=mcp_dispatch(session,"full",cancelled,McpOutput::Socket(client.stream),frame)?;
+        session=reply.state;
+        if let some(payload)=reply.message {let sent=io.local_write_line(client.stream,json.encode(payload))?;}
+    }
+    return ok(());
+}
+
+fn mcp_listen_loop(McpWorkspace ws,McpSocketPaths files,io.LocalListener listener) -> result<int> {
+    let pid=fs.replace_text_with_mode(files.pid,text_join([int_text(env.process_id()),"\n"],""),384)?;
+    stderr(text_join(["[gitbox-mcp] shared daemon 0.1.0 ready at ",fs.display(files.socket)," for ",int_text(list_len(ws.repositories))," repositories"],""));
+    let daemon=task.signals();
+    let clients=task.group();
+    let updates=task.channel(256)?;
+    let shared=McpSharedDaemon(task.slot(),task.cache(18446744073709551615),updates.sender,daemon);
+    let stamp=mcp_source_fingerprint(ws)?;
+    let ready=task.slot_publish(shared.current,0,McpDaemonGeneration(ws,some(stamp),mcp_retrieval_state(ws),none()));
+    let workers=task.group();
+    task.submit(workers,shared,mcp_daemon_watch);task.submit(workers,McpDaemonUpdates(shared,updates.receiver),mcp_daemon_updates);
+    let mut next_id=0;
+    while !task.marked(daemon,"shutdown") {
+        if let some(stream)=io.local_accept(listener,100)? {
+            next_id+=1;task.submit(clients,McpDaemonClient(ws,stream,daemon,shared,int_text(next_id)),mcp_daemon_client);
+        }
+        while let some(ready)=task.next_timeout(clients,1)? {
+            if let some(result_value)=ready {
+                if let err(reason)=result_value {stderr(text_join(["[gitbox-mcp] daemon client error: ",reason],""));}
+            } else {break;}
+        }
+    }
+    let cleaned=fs.remove_file(files.pid);
+    stderr("[gitbox-mcp] shared daemon stopped");
+    return ok(0);
+}
+fn mcp_start_daemon(path target) -> result<int> {
+    let ws=mcp_workspace_open(target)?;
+    if list_len(ws.repositories)==0 {return err(text_join(["no Git repositories were found for ",fs.display(ws.target)],""));}
+    let files=mcp_socket_paths(ws.target)?;
+    match io.local_bind(files.socket) {
+        ok(bound) {
+            if let some(listener)=bound {return mcp_listen_loop(ws,files,listener);}
+            stderr(text_join(["[gitbox-mcp] shared daemon is already running at ",fs.display(files.socket)],""));
+            return ok(0);
+        }
+        err(reason) {return err(text_join(["failed to bind daemon socket ",fs.display(files.socket),": ",reason],""));}
+    }
+}
+
+fn mcp_probe_peer(io.LocalStream stream) -> result<io.LocalStream> {
+    let line=io.local_exchange_line(stream,"{\"jsonrpc\":\"2.0\",\"id\":\"gitbox-bridge-probe\",\"method\":\"gitbox/daemonPing\",\"params\":{}}")?;
+    let response=json.parse(line)?;
+    if option_unwrap_or(mcp_field(response,"id"),"")!="gitbox-bridge-probe" {return err("daemon returned the wrong health-probe response");}
+    if let some(params)=json.get(response,"result") {
+        let protocol=option_unwrap_or(json.get(params,"protocol"),json.parse("null")?);
+        if option_unwrap_or(mcp_field(params,"version"),"")=="0.1.0" && json.encode(protocol)=="2" {
+            io.local_timeout(stream,0);
+            return ok(stream);
+        }
+    }
+    return err("daemon health probe reported an incompatible server version");
+}
+
+fn mcp_get_daemon(McpWorkspace ws,int startup_ms) -> result<io.LocalStream> {
+    let files=mcp_socket_paths(ws.target)?;
+    if let ok(connection)=io.local_connect(files.socket,750) {
+        if let some(stream)=connection {
+            match mcp_probe_peer(stream) {
+                ok(live) {return ok(live);}
+                err(reason) {return err(text_join(["shared daemon at ",fs.display(files.socket)," is unresponsive: ",reason],""));}
+            }
+        }
+    }
+    let child=process.background_self([path("mcp"),path("daemon"),ws.target],files.log,10485760)?;
+    let deadline=time.unix_ms()?+startup_ms;
+    while time.unix_ms()?<deadline {
+        if let ok(connection)=io.local_connect(files.socket,250) {
+            if let some(stream)=connection {if let ok(live)=mcp_probe_peer(stream) {return ok(live);}}
+        }
+        sleep(50);
+    }
+    return err(text_join(["Gitbox daemon did not become responsive at ",fs.display(files.socket),"; inspect ",fs.display(files.log)],""));
+}
+
+fn mcp_bridge(path target,text profile) -> result<int> {
+    let ws=mcp_workspace_open(target)?;
+    match mcp_get_daemon(ws,8000) {
+        err(reason) {
+            stderr(text_join(["[gitbox-mcp] ",reason,"; falling back to an isolated direct server for this session"],""));
+            return mcp_serve(target,profile);
+        }
+        ok(stream) {
+            let started=io.local_forward_stdin(stream)?;
+            while let some(line)=io.local_read_line(stream,18446744073709551615)? {
+                if text.trim(line)!="" {
+                    let mut rendered=line;
+                    if let ok(response)=json.parse(line) {rendered=json.encode(mcp_filter_tools(response,profile)?);}
+                    let sent=io.write_line(rendered)?;
+                }
+            }
+        }
+    }
+    return ok(0);
+}

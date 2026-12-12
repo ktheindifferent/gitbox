@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std text;
+use std json;
+use std toml;
+use std regex;
+
+json struct McpContract(text repository,text path,text kind,text name,int line);
+fn mcp_safe_label(text value) -> bool {
+    if value=="" || text.byte_len(value)>512 || text.has_control(value) || mcp_sanitize(value).count>0 || mcp_opaque_token(value) {return false;}
+    if let ok(parts)=text.split_once(value,"://") {let authority=text.first_segment(parts[1],"/");if text_contains(authority,"@") && text_contains(authority,":") {return false;}}
+    return true;
+}
+fn mcp_xml_values(text source,text tag) -> list<text> {
+    let parts=text_split(source,text_join(["<",tag,">"],""));
+    let mut values=list<text>();let mut i=1;
+    while i<list_len(parts) {
+        if let ok(pair)=text.split_once(parts[i],text_join(["</",tag,">"],"")) {
+            let value=text.trim(pair[0]);if value!="" && text.byte_len(value)<=256 {push(values,value);}
+        } else {break;}
+        i+=1;
+    }
+    return values;
+}
+fn mcp_packages(text path_name,text raw,list<text> lines) -> list<text> {
+    let name=text.ascii_lower(text.last_segment(path_name,"/"));
+    let mut values=list<text>();
+    if name=="cargo.toml" || name=="pyproject.toml" {
+        if let ok(manifest)=toml.parse(raw) {
+            let mut sections=list<json.Value>();
+            if name=="cargo.toml" {if let some(item)=json.get(manifest,"package") {push(sections,item);}}
+            else {
+                if let some(item)=json.get(manifest,"project") {push(sections,item);}
+                if let some(tool)=json.get(manifest,"tool") {if let some(item)=json.get(tool,"poetry") {push(sections,item);}}
+            }
+            for section in sections {if let some(value)=mcp_field(section,"name") {push(values,value);}}
+        }
+    } else if name=="package.json" || name=="composer.json" {
+        if let ok(manifest)=json.parse(raw) {if let some(value)=mcp_field(manifest,"name") {push(values,value);}}
+    } else if name=="go.mod" {
+        for line in lines {if let some(value)=text.strip_prefix(text.trim(line),"module ") {push(values,text.trim(value));}}
+    } else if name=="pom.xml" {
+        let ids=mcp_xml_values(raw,"artifactId");if list_len(ids)>0 {push(values,ids[0]);}
+    } else if text.ends_with(name,".csproj") {
+        for key in ["AssemblyName","RootNamespace"] {for value in mcp_xml_values(raw,key) {push(values,value);}}
+    }
+    let mut safe=map<text,bool>();
+    for value in values {if mcp_safe_label(value) {put(safe,value,true);}}
+    return map_keys(safe);
+}
+fn mcp_contracts(text repo,text path_name,list<text> lines) -> list<McpContract> {
+    let lower=text.ascii_lower(path_name);
+    let proto=text.ends_with(lower,".proto");let gql=text.ends_with(lower,".gql") || text.ends_with(lower,".graphql");
+    let api=text_contains(lower,"openapi") || text_contains(lower,"swagger");
+    let mut contracts=list<McpContract>();
+    if !proto && !gql && !api && !text.ends_with(lower,".json") {return contracts;}
+    let mut parser=none();
+    if proto {if let ok(p)=regex.compile("^(package|service|message|rpc) ([\\p{L}\\p{N}_.]+)") {parser=some(p);}}
+    if gql {if let ok(p)=regex.compile("^(type|input|interface|enum|scalar) ([_$\\p{Alphabetic}][_$\\p{Alphabetic}\\p{Number}]*)") {parser=some(p);}}
+    let mut i=0;
+    while i<list_len(lines) && i<100000 && list_len(contracts)<2000 {
+        let s=text.trim(lines[i]);i+=1;
+        let mut kind="";let mut name="";
+        if let some(p)=parser {
+            if let some(groups)=regex.captures(p,s) {
+                kind=text_join([if proto {"proto-"} else {"graphql-"},option_unwrap_or(groups[1],"")],"");
+                name=option_unwrap_or(groups[2],"");
+            }
+        } else if api {
+            if text.starts_with(s,"/") && text.ends_with(s,":") {kind="openapi-path";name=option_unwrap_or(text.strip_suffix(s,":"),s);}
+            else if let some(value)=text.strip_prefix(s,"operationId:") {kind="openapi-operation";name=text.trim(value);}
+        } else if text_contains(s,"\"$id\"") {
+            if let ok(pair)=text.split_once(s,":") {kind="json-schema";name=text.trim(pair[1]);}
+        }
+        if kind=="openapi-operation" || kind=="json-schema" {
+            let mut done=false;
+            while !done {
+                let before=name;
+                for edge in [" ",",","'","\""] {
+                    name=option_unwrap_or(text.strip_prefix(name,edge),name);name=option_unwrap_or(text.strip_suffix(name,edge),name);
+                }
+                done=name==before;
+            }
+        }
+        if kind!="" && mcp_safe_label(name) {push(contracts,McpContract(repo,path_name,kind,name,i));}
+    }
+    return contracts;
+}

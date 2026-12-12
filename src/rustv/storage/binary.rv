@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Gitbox binary artifact synopsis v1. Keep the same budgets and byte ordering
+// as the Rust exporter so the text, content IDs and Parquet rows stay stable.
+use std bytes;
+use std encoding;
+use std json;
+use std math;
+use std text;
+
+struct BinaryRun(int offset, int length, text layout, text value, int occurrences);
+struct BinaryStrings(list<BinaryRun> entries, int total);
+
+fn binary_run_offset(BinaryRun run) -> int {return run.offset;}
+fn binary_run_priority(BinaryRun run) -> int {
+    // Inputs are bounded at 64 MiB. Prefer longer, then even-aligned, then
+    // earlier runs when the same bytes admit two UTF-16 interpretations.
+    return ((67108864-run.length)*2 + run.offset%2)*67108864 + run.offset;
+}
+
+fn binary_strings(bytes data) -> result<BinaryStrings> {
+    let mut runs = list<BinaryRun>();
+    let mut total = 0;
+    for layout in ["ascii", "utf-16le", "utf-16be"] {
+        // Upstream checks ASCII across the entire run. For wide text the
+        // preview itself must be nonblank, including runs beyond the cap.
+        let found = bytes.ascii_runs(data, layout, 6, 3, 4096, 32768-list_len(runs), layout!="ascii")?;
+        total += found.total;
+        for entry in found.entries {
+            push(runs, BinaryRun(entry.offset, entry.length, layout, entry.text, 1));
+        }
+    }
+
+    // Accepted UTF-16 intervals are disjoint. Only the last start before
+    // this run's end can overlap it. ASCII observations remain independent.
+    let mut intervals = map<int,int>();
+    let mut kept = list<BinaryRun>();
+    for run in sorted_by(runs, binary_run_priority) {
+        if run.layout!="ascii" {
+            let end = run.offset+run.length;
+            if let some(previous_end) = map_get_before(intervals, end) {
+                if previous_end>run.offset {continue;}
+            }
+            put(intervals, run.offset, end);
+        }
+        push(kept, run);
+    }
+
+    let mut indexes = map<text,int>();
+    let mut unique = list<BinaryRun>();
+    for run in sorted_by(kept, binary_run_offset) {
+        let key = text_join([run.layout, run.value], ":");
+        if let some(index) = map_get(indexes, key) {
+            let mut saved = unique[index];
+            saved.occurrences += 1;
+            let replaced = list_replace(unique, index, saved);
+        } else if list_len(unique)<8192 {
+            put(indexes, key, list_len(unique));
+            push(unique, run);
+        }
+    }
+    return ok(BinaryStrings(unique, total));
+}
+
+fn binary_hex_offset(int offset) -> text {
+    let digits = encoding.hex_int(offset);
+    return text_join([text.repeat("0", 8-text.byte_len(digits)), digits], "");
+}
+
+fn binary_sparse_map(bytes data, int nonzero) -> option<text> {
+    let length = bytes.len(data);
+    if nonzero==0 || nonzero>65536 || nonzero*100>length*2 {return none();}
+    let mut offset = 0;
+    let mut estimate = 0;
+    let mut lines = list<text>();
+    while let some(start) = bytes.find_not(data, offset, 0) {
+        offset = option_unwrap_or(bytes.find_byte(data, start, 0), length);
+        let count = offset-start;
+        estimate += count*2+48;
+        if list_len(lines)>=16384 || estimate>524288 {return none();}
+        push(lines, text_join(["@0x", binary_hex_offset(start), " +", int_text(count),
+            ": ", encoding.hex(data[start..offset]), "\n"], ""));
+    }
+    return some(text_join(lines, ""));
+}
+
+fn binary_hex_window(bytes data, int start, int length) -> result<text> {
+    let end = start+length;
+    let mut output = text_join(["\n### bytes 0x", encoding.hex_int(start),
+        "..0x", encoding.hex_int(end), "\n"], "");
+    let mut offset = start;
+    while offset<end {
+        let next = if end-offset>16 {offset+16} else {end};
+        let line = data[offset..next];
+        let hexes = encoding.hex(line);
+        let mut printable = list<int>();
+        text_append(output, text_join([binary_hex_offset(offset), "  "], ""));
+        for i, byte in line {
+            text_append(output, text_join([hexes[i*2..i*2+2], " "], ""));
+            push(printable, if byte>=32 && byte<=126 {byte} else {46});
+        }
+        let chars = encoding.text(option_ok_or(bytes.from_octets(printable), "invalid printable byte")?)?;
+        text_append(output, text_join([text.repeat("   ", 16-bytes.len(line)), " |", chars, "|\n"], ""));
+        offset = next;
+    }
+    return ok(output);
+}
+
+fn binary_hexdump(bytes data, list<BinaryRun> entries, int budget) -> result<text> {
+    let length = bytes.len(data);
+    if length==0 {return ok(if budget>=8 {"(empty)\n"} else {""});}
+    let mut offsets = map<int,bool>();
+    put(offsets, 0, true);
+    for i, run in entries {
+        if i==32 {break;}
+        if run.offset>=32 {put(offsets, (run.offset-32)/16*16, true);}
+    }
+    let mut next = 0;
+    for bucket in 0..16 {
+        let start = length*bucket/16;
+        let end = length*(bucket+1)/16;
+        if start==end {continue;}
+        if next<=start {
+            next = option_unwrap_or(bytes.find_not(data, start, 0), length);
+        }
+        if next<end {put(offsets, next/16*16, true);}
+    }
+    if length>128 {
+        if let some(last) = bytes.find_not(data, length-128, 0) {
+            put(offsets, (length-128)/16*16, true);
+        }
+    }
+    let mut sampled = 0;
+    let mut remaining = budget;
+    let mut output = "";
+    for offset in map_keys(offsets) {
+        let mut count = if offset==0 {256} else {64};
+        if count>length-offset {count=length-offset;}
+        if count>4096-sampled {count=4096-sampled;}
+        if count==0 {break;}
+        let block = binary_hex_window(data, offset, count)?;
+        let size = text.byte_len(block);
+        if size>remaining {break;}
+        text_append(output, block);
+        remaining -= size;
+        sampled += count;
+    }
+    return ok(output);
+}
+
+fn binary_entropy(list<int> counts, int length) -> result<text> {
+    if length==0 {return ok("0.000");}
+    let mut bits = -0.0f64;
+    for count in counts {
+        if count>0 {
+            let p = math.real(count)/math.real(length);
+            bits -= p*math.log2_64(p);
+        }
+    }
+    return json.fixed(json.value(bits)?, 3);
+}
+
+fn binary_string_line(BinaryRun run) -> result<text> {
+    let chars = if run.layout=="ascii" {run.length} else {run.length/2};
+    let mut extra = "";
+    if chars>text.byte_len(run.value) {extra=text_join([" original_chars=", int_text(chars)], "");}
+    return ok(text_join(["- offset=0x", encoding.hex_int(run.offset), " encoding=", run.layout,
+        " bytes=", int_text(run.length), " occurrences=", int_text(run.occurrences), extra,
+        " value=", json.encode_record(run.value)?, "\n"], ""));
+}
+
+fn binary_synopsis(text name, text oid, bytes data, text hint) -> result<text> {
+    let length = bytes.len(data);
+    if length>67108864 {return err("binary synopsis input exceeds 64 MiB");}
+    let counts = bytes.histogram(data);
+    let nonzero = length-counts[0];
+    let mut printable = counts[9];
+    for byte in 32..127 {printable+=counts[byte];}
+    let strings = binary_strings(data)?;
+    let sparse = binary_sparse_map(data, nonzero);
+    let mut representation = "bounded_synopsis_not_reconstructable";
+    let mut exact = "";
+    if nonzero==0 {
+        representation = "exact_zero_fill";
+        exact = "## Exact binary representation\nAll bytes from offset 0 through original_size_bytes are zero.\n\n";
+    } else if let some(ranges) = sparse {
+        representation = "exact_sparse_nonzero_map";
+        exact = text_join(["## Exact sparse binary representation\n",
+            "Unlisted byte offsets are zero; listed runs contain the complete nonzero payload.\n", ranges, "\n"], "");
+    }
+    let mut output = text_join(["# Gitbox binary artifact synopsis v1\npath: ", json.encode_record(name)?,
+        "\nformat: ", hint, "\nrepresentation: ", representation,
+        "\noriginal_size_bytes: ", int_text(length), "\ngit_blob_oid: ", oid,
+        "\nraw_sha1: ", encoding.sha1(data), "\nzero_bytes: ", int_text(counts[0]),
+        "\nnonzero_bytes: ", int_text(nonzero), "\nprintable_ascii_bytes: ", int_text(printable),
+        "\nentropy_bits_per_byte: ", binary_entropy(counts, length)?,
+        "\nextracted_string_runs: ", int_text(strings.total), "\n\n", exact, "## Extracted strings\n"], "");
+    if list_len(strings.entries)==0 {text_append(output, "(none)\n");}
+    let limit = 1048576;
+    if text.byte_len(output)>=limit {return ok(text.truncate_utf8(output, limit));}
+    let mut remaining = limit-text.byte_len(output);
+    let mut omitted = strings.total>list_len(strings.entries);
+    for run in strings.entries {
+        let line = binary_string_line(run)?;
+        let size = text.byte_len(line);
+        if size>remaining {omitted=true;break;}
+        text_append(output, line);
+        remaining -= size;
+    }
+    if omitted && list_len(strings.entries)>0 {
+        let note = "[additional or overlapping string interpretations omitted]\n";
+        if text.byte_len(note)<=remaining {
+            text_append(output, note);
+            remaining -= text.byte_len(note);
+        }
+    }
+    if let none() = sparse {
+        let title = "\n## Representative hexdump\n";
+        if text.byte_len(title)<=remaining {
+            text_append(output, title);
+            remaining -= text.byte_len(title);
+        }
+        text_append(output, binary_hexdump(data, strings.entries, remaining)?);
+    }
+    return ok(output);
+}

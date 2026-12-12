@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use std syntax;
+use std text;
+use std encoding;
+use std json;
+
+json struct McpSyntaxFact(text id,text language,text relation,text kind,text name,option<text> target,text repository,text path,int start_line,int end_line,option<text> parent_id,text signature);
+struct McpSyntaxParent(int after,text id);
+
+fn mcp_syntax_language(text name) -> option<text> {
+    let ext=mcp_extension(name);
+    if ext=="rs" {return some("rust");}
+    if cli_one_of(ext,["py","pyi"]) {return some("python");}
+    if cli_one_of(ext,["js","jsx","mjs","cjs"]) {return some("javascript");}
+    if cli_one_of(ext,["ts","mts","cts"]) {return some("typescript");}
+    if cli_one_of(ext,["go","java","tsx"]) {return some(ext);}
+    if cli_one_of(ext,["c","h"]) {return some("c");}
+    if cli_one_of(ext,["cc","cpp","cxx","hh","hpp","hxx"]) {return some("cpp");}
+    return none();
+}
+fn mcp_syntax_definition(text kind) -> option<text> {
+    if cli_one_of(kind,["function_item","function_definition","function_declaration"]) {return some("function");}
+    if cli_one_of(kind,["method_definition","method_declaration"]) {return some("method");}
+    if kind=="constructor_declaration" {return some("constructor");}
+    if cli_one_of(kind,["class_definition","class_declaration","class_specifier"]) {return some("class");}
+    if cli_one_of(kind,["struct_item","struct_specifier"]) {return some("struct");}
+    if cli_one_of(kind,["enum_item","enum_declaration","enum_specifier"]) {return some("enum");}
+    if kind=="trait_item" {return some("trait");}
+    if kind=="interface_declaration" {return some("interface");}
+    if cli_one_of(kind,["type_item","type_alias_declaration","type_definition","type_spec"]) {return some("type");}
+    if cli_one_of(kind,["mod_item","namespace_definition"]) {return some("module");}
+    if kind=="macro_definition" {return some("macro");}
+    return none();
+}
+fn mcp_syntax_names(syntax.Node node,bool shorthand,int limit) -> list<text> {
+    let mut kinds=["identifier","field_identifier","type_identifier","property_identifier","namespace_identifier"];
+    if shorthand {push(kinds,"shorthand_field_identifier");}
+    let mut names=list<text>();
+    for candidate in syntax.within(node,kinds,limit) {
+        let name=text.trim(syntax.text(candidate,256));
+        if name!="" {push(names,name);}
+    }
+    return names;
+}
+fn mcp_syntax_name(syntax.Node node) -> option<text> {
+    for field in ["name","declarator","type"] {
+        if let some(candidate)=syntax.field(node,field) {
+            let names=mcp_syntax_names(candidate,true,1);
+            if list_len(names)>0 {return some(names[0]);}
+        }
+    }
+    let names=mcp_syntax_names(node,true,1);
+    if list_len(names)>0 {return some(names[0]);}
+    return none();
+}
+fn mcp_syntax_field(syntax.Node node,text field) -> option<text> {
+    if let some(candidate)=syntax.field(node,field) {
+        let value=text.trim(syntax.text(candidate,256));
+        if value!="" {return some(value);}
+    }
+    return none();
+}
+fn mcp_cache_safe(text raw) -> text {
+    let mut safe=list<text>();
+    for part in text.split_delimiters(mcp_sanitize(raw).content,"\"'`()[]{},;=:") {
+        push(safe,if mcp_opaque_token(part) {"[REDACTED OPAQUE TOKEN]"} else {part});
+    }
+    return text_join(safe,"");
+}
+fn mcp_syntax_fact(text repo,text path_name,text language,syntax.Node node,text relation,text kind,text name,option<text> target,option<text> parent,text signature) -> McpSyntaxFact {
+    let mut zero="";if let ok(value)=encoding.text(hex"00") {zero=value;}
+    let key=text_join([repo,path_name,relation,kind,name,option_unwrap_or(target,""),option_unwrap_or(parent,""),""],zero);
+    let id=text_join(["syntax:",encoding.sha1(encoding.bytes(key))],"");
+    return McpSyntaxFact(id,language,relation,kind,name,target,repo,path_name,node.start_line,node.end_line,parent,signature);
+}
+fn mcp_syntax_facts(text repo,text path_name,text source) -> list<McpSyntaxFact> {
+    let mut out=list<McpSyntaxFact>();
+    let mut language="";
+    if let some(name)=mcp_syntax_language(path_name) {language=name;} else {return out;}
+    let mut owner=map<int,McpSyntaxParent>();
+    let mut depth=0;
+    let recognized=["impl_item","function_item","function_definition","function_declaration","method_definition","method_declaration","constructor_declaration","class_definition","class_declaration","class_specifier","struct_item","struct_specifier","enum_item","enum_declaration","enum_specifier","trait_item","interface_declaration","type_item","type_alias_declaration","type_definition","type_spec","mod_item","namespace_definition","macro_definition","call_expression","method_invocation","macro_invocation","use_declaration","import_statement","import_declaration","preproc_include"];
+    if let ok(tree)=syntax.parse(language,source) {
+        for node in syntax.nodes(tree,recognized,18446744073709551615) {
+            if list_len(out)>=5000 {break;}
+            let mut parent=none();
+            while depth>0 {
+                if let some(entry)=map_get(owner,depth) {
+                    if node.index<entry.after {parent=some(entry.id);break;}
+                }
+                depth-=1;
+            }
+            let raw=text.trim(syntax.text(node,512));
+            let signature=mcp_cache_safe(text.truncate_utf8(text.trim(text.first_segment(text.first_segment(raw,"{"),"\n")),500));
+            if node.kind=="impl_item" {
+                let name=option_unwrap_or(mcp_syntax_field(node,"type"),"unknown");
+                let target=mcp_syntax_field(node,"trait");
+                let fact=mcp_syntax_fact(repo,path_name,language,node,"implementation","implementation",name,target,parent,signature);
+                depth+=1;put(owner,depth,McpSyntaxParent(node.after,fact.id));push(out,fact);
+            } else if let some(kind)=mcp_syntax_definition(node.kind) {
+                if let some(name)=mcp_syntax_name(node) {
+                    let fact=mcp_syntax_fact(repo,path_name,language,node,"definition",kind,name,none(),parent,signature);
+                    depth+=1;put(owner,depth,McpSyntaxParent(node.after,fact.id));push(out,fact);
+                    let mut targets=map<text,bool>();
+                    for child in syntax.children(node) {
+                        if cli_one_of(option_unwrap_or(child.field,""),["superclass","interfaces","super_interfaces","superclasses"]) || text_contains(child.kind,"heritage") || text_contains(child.kind,"implements") || text_contains(child.kind,"extends") || text_contains(child.kind,"base_class") {
+                            for target in mcp_syntax_names(child,false,18446744073709551615) {if target!=name {put(targets,target,true);}}
+                        }
+                    }
+                    for target in map_iter_keys(targets) {push(out,mcp_syntax_fact(repo,path_name,language,node,"implementation",kind,name,some(target),some(fact.id),signature));}
+                }
+            } else if cli_one_of(node.kind,["call_expression","method_invocation","macro_invocation"]) {
+                let mut target=mcp_syntax_field(node,"function");
+                if let none()=target {target=mcp_syntax_field(node,"name");}
+                if let none()=target {target=mcp_syntax_name(node);}
+                if let some(name)=target {push(out,mcp_syntax_fact(repo,path_name,language,node,"call",node.kind,name,target,parent,signature));}
+            } else {push(out,mcp_syntax_fact(repo,path_name,language,node,"import",node.kind,signature,some(signature),parent,signature));}
+        }
+    }
+    let mut distinct=list<McpSyntaxFact>();
+    let mut seen=map<text,bool>();
+    for fact in out {
+        let key=text_join([int_text(fact.start_line),fact.id]," ");
+        if let none()=map_get(seen,key) {put(seen,key,true);push(distinct,fact);}
+    }
+    return distinct;
+}
